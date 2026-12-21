@@ -146,25 +146,30 @@ async function saveRegistry(board, reg) {
 }
 
 /** The configured `orcaCli`, else `orca` or `orca-ide` from PATH. */
-export async function findCli(entry) {
-  const candidates = entry.cli ? [entry.cli] : (process.env.PATH || '').split(path.delimiter).filter((d) => path.isAbsolute(d)).flatMap((d) => CLI_NAMES.map((n) => path.join(d, n)))
+export async function findCli(entry, names = CLI_NAMES) {
+  const candidates = entry.cli ? [entry.cli] : (process.env.PATH || '').split(path.delimiter).filter((d) => path.isAbsolute(d)).flatMap((d) => names.map((n) => path.join(d, n)))
   for (const file of candidates) {
     try { if ((await fs.stat(file)).isFile()) { await fs.access(file, fs.constants.X_OK); return file } } catch { /* next */ }
   }
   throw new Error(entry.cli ? `${entry.cli} is not an executable file` : `the orca CLI (${CLI_NAMES.join(' or ')}) is not on PATH; set orcaCli in ${configFile()}`)
 }
 
-/** The one way out: `orca automations run --id <automation> --json`, no shell, fixed arguments and a small
- *  environment of its own. Starts a run of the automation the config names; nothing from the board goes with it. */
+/** The one way out: `orca automations run --id <automation> --json`. Starts a run of the automation the config
+ *  names; nothing from the board goes with it. */
 export async function runAutomation(entry) {
   if (!UUID_RE.test(entry.automation)) throw new Error('refused: the automation id is not valid')
-  const cli = await findCli(entry)
+  const result = await runCli(await findCli(entry), ['automations', 'run', '--id', entry.automation, '--json'], 60000)
+  return { run: result?.runId ?? result?.run?.id ?? null, status: result?.run?.status ?? null }
+}
+
+/** Runs the Orca CLI with fixed arguments, no shell and a small environment of its own; its `result`, or why not. */
+export function runCli(cli, args, timeout) {
   const keep = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'XDG_RUNTIME_DIR', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'TEMP', 'TMP']
   const env = Object.fromEntries(keep.filter((k) => process.env[k]).map((k) => [k, process.env[k]]))
-  return new Promise((resolve, reject) => execFile(cli, ['automations', 'run', '--id', entry.automation, '--json'], { env, timeout: 60000, maxBuffer: 1 << 20, windowsHide: true }, (err, stdout, stderr) => {
+  return new Promise((resolve, reject) => execFile(cli, args, { env, timeout, maxBuffer: 1 << 20, windowsHide: true }, (err, stdout, stderr) => {
     let out = null
     try { out = JSON.parse(stdout) } catch { /* not JSON */ }
-    if (!err && out?.ok) return resolve({ run: out.result?.runId ?? out.result?.run?.id ?? null, status: out.result?.run?.status ?? null })
+    if (!err && out?.ok) return resolve(out.result)
     reject(new Error(String(out?.error?.message || stderr || err?.message || 'no answer from the orca CLI').trim().split('\n')[0].slice(0, 300)))
   }))
 }
@@ -205,11 +210,13 @@ export async function claim(entry, id) {
     return { code: 3, ok: false, error: `notice ${id} was already claimed: do nothing` }
   }
   try {
+    // Read again now that the claim exists: a card started from the board meanwhile (withdraw) is no longer this one's.
+    const { approvals: latest } = await loadRegistry(board)
     const now = JSON.parse(await fs.readFile(board, 'utf8'))
     const ready = [], skipped = []
     for (const tid of notice.tasks) {
-      const t = findTask(now, tid), r = readiness(now, tid), a = reg.approvals.find((x) => x.notice === id && x.task.toUpperCase() === tid.toUpperCase())
-      const why = !t ? 'deleted' : !a || scopeOf(t) !== a.scope ? 'title or description changed since the approval'
+      const t = findTask(now, tid), r = readiness(now, tid), a = latest.find((x) => x.notice === id && x.task.toUpperCase() === tid.toUpperCase())
+      const why = !t ? 'deleted' : a?.status === 'dropped' ? a.reason : !a || scopeOf(t) !== a.scope ? 'title or description changed since the approval'
         : r.state !== 'ready' ? (r.state === 'blocked' ? `blocked by ${r.unmet.join(', ')}` : `state is ${r.state}`) : null
       if (why) skipped.push({ id: tid, why }); else ready.push(t.id)
     }
@@ -218,6 +225,32 @@ export async function claim(entry, id) {
     await handle.writeFile(JSON.stringify({ at: new Date().toISOString(), ...result }, null, 2) + '\n')
     return { code: 0, ...result }
   } finally { await handle.close() }
+}
+
+/** A person starts an agent on this card from the board: its approvals not yet claimed end here, so no automation
+ *  picks it up too. Returns when an automation's agent already claimed it and may be about to start it (no other one
+ *  should start then), else null. An agent's note after the claim, or a new approval, shows that claim is over. */
+async function withdraw(board, id) {
+  const reg = await loadRegistry(board)
+  const mine = reg?.approvals.filter((a) => String(a.task).toUpperCase() === id.toUpperCase()) ?? []
+  if (!mine.length) return null
+  const last = mine.at(-1), before = JSON.stringify(reg)
+  for (const a of mine) {
+    if (!['pending', 'waiting', 'noticed'].includes(a.status) || (a.notice && await exists(claimOf(board, a.notice)))) continue
+    // No scope: receivers from before 1.2.0, which some automations still name, skip the card too.
+    Object.assign(a, { status: 'dropped', reason: 'an agent was started from the card', scope: null })
+    delete a.waitingOn
+  }
+  for (const n of reg.notices) {
+    if (['sending', 'sent', 'failed'].includes(n.status) && reg.approvals.every((a) => a.notice !== n.id || a.status === 'dropped')) n.status = 'dropped'
+  }
+  if (JSON.stringify(reg) !== before) await saveRegistry(board, reg)
+  // Looked at after saving: a claim made since reads the registry as it is now, and leaves this card.
+  if (!last.notice || !(await exists(claimOf(board, last.notice)))) return null
+  const taken = await fs.readFile(claimOf(board, last.notice), 'utf8').then(JSON.parse).catch(() => ({ at: null }))
+  if (taken.ready && !taken.ready.some((x) => x.toUpperCase() === id.toUpperCase())) return null
+  const notes = findTask(JSON.parse(await fs.readFile(board, 'utf8')), id)?.notes ?? []
+  return notes.some((n) => n.by !== 'human' && Date.parse(n.at) > Date.parse(taken.at)) ? null : { at: taken.at }
 }
 
 /** The approvals of one worker. Every call reads the config again, so turning approvals on, off or pausing them
@@ -251,6 +284,11 @@ export function approvals(orca, show) {
       if (!entry) return orca.log(`approved ${ids.join(', ')}: agent approvals are off for this board, nothing is recorded or started`)
       await engineFor(entry).saved(text)
       await engineFor(entry).record(ids, text, editor)
+    },
+    /** withdraw(), in turn with everything else that writes this board's registry. */
+    async withdraw(board, id) {
+      const real = await fs.realpath(board)
+      return engines.has(real) ? engines.get(real).withdraw(id) : withdraw(real, id)
     },
     retry: () => { for (const e of engines.values()) e.retry() },
     item: () => configWarning ?? [...engines.values()].map((e) => e.warning).find(Boolean) ?? null,
@@ -417,6 +455,11 @@ function engine(orca, board, changed) {
   return Object.assign(self, {
     saved: (text) => saved(text).catch(() => {}),
     record: (ids, text, editor) => record(ids, text, editor).catch((e) => { orca.log(`approval not recorded: ${e.message}`); warn(`Kanvas: an approval could not be recorded (${e.message}); tell your agent by hand`) }),
+    withdraw: (id) => serial(async () => {
+      const claimed = await withdraw(board, id), reg = await loadRegistry(board)
+      if (reg) warnFor(reg)
+      return claimed
+    }),
     retry: () => flush(true).catch(() => {}),
     wake: () => at(delayMs, false),
     stop: () => {

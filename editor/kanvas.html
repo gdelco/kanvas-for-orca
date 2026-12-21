@@ -2795,7 +2795,7 @@ const agentMark = (by) => h("span", { class: "agent", style: `--a:${by === "huma
 function cardLabel(t, vs, waits) {
   const q = openQuestion(t), w = vs === "doing" || vs === "review" ? worker(t) : null;
   const who = q ? q.by : vs === "blocked" ? `waiting on ${waits.join(", ")}` : w ? w.by : vs === "proposed" ? t.by : null;
-  return compact(`${t.id} ${t.title}`, q ? "Waiting for you" : LABEL[vs], who || null).join(", ");
+  return compact(`${t.id} ${t.title}`, q ? "Waiting for you" : LABEL[vs], who || null, orcaKanvasSays(t)).join(", ");
 }
 
 function cardFoot(t) {
@@ -2816,7 +2816,7 @@ function cardFoot(t) {
   } else {
     left = h("span", { class: "grow" });
   }
-  return h("div", { class: "card-foot" }, left, notes ? h("span", { title: `${notes} note${notes > 1 ? "s" : ""}` }, icon("note"), ` ${notes}`) : null);
+  return h("div", { class: "card-foot" }, left, orcaKanvasCard(t), notes ? h("span", { title: `${notes} note${notes > 1 ? "s" : ""}` }, icon("note"), ` ${notes}`) : null);
 }
 
 const isYoloTarget = (t) => yoloActive(t) && same(yoloVia(t), t.id);
@@ -3807,7 +3807,7 @@ function stateMoves(t) {
     case "proposed": return [{ label: "Approve", icon: "check", run: () => undoable(orcaKanvasApproval([t.id], ops.state(t.id, seenOf(t), "todo")), moveWords(t.state, "todo")[0].replace("%", t.id)), to: "todo", primary: true },
       ...(changeRequest(t) ? [] : [{ label: "Ask for changes", icon: "edit", run: () => askChanges(t), asks: true }]),
       { label: "Reject", icon: "trash", run: () => removeTask(t), danger: true, asks: true }];
-    case "todo": return [{ label: "Start", icon: "play", run: to("doing"), to: "doing", primary: true }];
+    case "todo": return [{ label: "Start", icon: "play", run: to("doing"), to: "doing", primary: true }, ...orcaKanvasMoves(t)];
     case "doing": return [{ label: "Send to review", icon: "check", run: to("review"), to: "review", primary: true }, { label: "Mark done", icon: "check", run: to("done"), to: "done" }, { label: "Pause", icon: "pause", run: to("todo"), to: "todo" }];
     case "review": return [{ label: "Mark done", icon: "check", run: () => review(t, "done"), to: "done", primary: true }, { label: "Send back", icon: "back", run: () => sendBack(t), to: "todo", asks: true }];
     case "done": return [{ label: "Reopen", icon: "back", run: to("todo"), to: "todo" }];
@@ -4059,6 +4059,7 @@ function fillPanel(panel, t) {
     h("div", { class: "p-body" },
       title,
       nowCard(t, vs, ro, top),
+      orcaKanvasPanel(t),
       desc ? h("section", { class: "p-sec" },
         t.desc || ui.editingDesc ? h("div", { class: "section-head" }, "Description",
           checks.length ? [h("span", { class: "lane-bar", title: `${done} of ${checks.length} checked` }, h("i", { style: `width:${(100 * done) / checks.length}%` })), h("span", { class: "count" }, `${done}/${checks.length}`)] : null,
@@ -5024,7 +5025,7 @@ async function orcaShowBoardMenu() {
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, modal, toast, icon, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {
   await refreshBoards();

@@ -5,7 +5,7 @@
 // KANVAS_UI_SHOTS=<dir> also saves the listing screenshots, 1600x1000, in the dark theme, and the cover's Graph (docs/development.md).
 // With KANVAS_PY=<kanvas.py> it also checks that what the page writes is what the Kanvas CLI writes.
 // Skipped when Chromium is missing (CHROME=<path> names another one).
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { execFileSync, spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -117,7 +117,7 @@ function tools(b) {
 // behind `orca.plugin.request`. `hold` delays the worker's answers to board reads, to time an agent's write.
 // `results` replaces host answers (another workspace list); `launcher` is the document of the editor opened.
 async function openPlugin(b, dir, { results = {}, launcher = null, before = null, lose = null } = {}) {
-  const host = mockHost({ capabilities: ['workspace:read', 'workspace:write'], results: {
+  const host = mockHost({ capabilities: ['workspace:read', 'workspace:write', 'workspace:create', 'agent:read', 'agent:launch', 'storage:own'], results: {
     'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }], truncated: false },
     'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'trailhead', terminals: [] },
     ...results,
@@ -698,6 +698,189 @@ test('a tab opened while the worker does not answer finds its board once it does
   } finally {
     await b.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Start agent… on a ready card, its state and its pull request on the card: confirmed in the dialog, by mouse and keyboard, light and dark', { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-bin-')), oldPath = process.env.PATH
+  writeFileSync(path.join(bin, 'orca-ide'), `#!/bin/sh\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true},{"id":"codex","name":"Codex","default":false}]}}'\n`)
+  chmodSync(path.join(bin, 'orca-ide'), 0o755)
+  process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const PR = 'https://github.com/example/trailhead/pull/12', MR = 'https://gitlab.example.org/maps/tiles/-/merge_requests/7'
+  agent(dir, (x) => {
+    const of = (id) => x.tasks.find((t) => t.id === id)
+    of('AP-02').state = 'done'
+    of('AP-04').desc = 'Dim the screen between turns.\n\nRepo: trailhead-app'
+    note('MP-04', `PR: ${PR}/files?w=1#diff).`)(x)
+    of('LN-01').desc = `See ${MR}. Before it: ${PR}`
+    // Nothing of this is a link to a request.
+    of('BT-01').desc = `javascript:alert(1)//github.com/a/b/pull/1 http://github.com/a/b/pull/2 https://me:pw@github.com/a/b/pull/3 https://github.com/a/b/pull/4x https://github.com/pull/5 https://evil.example/?https://github.com/a/b/pull/6`
+    note('BT-01', `https://github.com/a/"onmouseover="alert(1)/pull/7 https://github.com/<img src=x onerror=alert(1)>/b/pull/8`)(x)
+  })
+  const projects = [['app', 'trailhead-app'], ['web', 'trailhead-web']].map(([id, name]) => ({ id, name, kind: 'git', path: `/srv/code/${name}`, hostId: 'local', hidden: false }))
+  const own = { id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }
+  let workspaces = [own], agents = [], terminals = [], create = null
+  const made = (p) => { workspaces = [own, { id: 'identity:wt2:local:1', kind: 'worktree', name: p.name, path: `/srv/code/${p.name}`, projectId: p.projectId, branch: p.name, hostId: 'local' }]; return 'identity:wt2:local:1' }
+  const works = (p) => { agents = [{ terminalId: 'term_1', title: null, agent: p.agent, state: 'working', stateStartedAt: 1 }]; terminals = [{ id: 'term_1' }]; return { workspaceId: made(p), terminalId: 'term_1' } }
+  const results = { 'workspace.list': () => ({ workspaces, truncated: false }), 'project.list': { projects, truncated: false }, 'agents.list': () => ({ agents }), 'terminal.list': () => ({ terminals, truncated: false }),
+    'terminal.focus': { focused: true }, 'workspace.open': { opened: true }, 'workspace.create': (p) => create(p) }
+  const b = await browser()
+  try {
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false })
+    await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
+    const t = tools(b), state = await openPlugin(b, dir, { results }), host = state.worker.host
+    const card = (id) => `.card[data-id="${id}"]`, chips = (id) => t.evaluate(`[...document.querySelectorAll('${card(id)} .orca-chip')].map((x) => x.textContent)`)
+    const press = (text, within = '#panel') => t.evaluate(`(() => { const x = [...document.querySelectorAll('${within} button')].find((x) => x.textContent.includes(${JSON.stringify(text)})); x?.focus(); return !!x && document.activeElement === x })()`)
+    const enter = async () => { await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' }); await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }) }
+    // The canvas moves when the panel opens or closes: a click waits until its target stays put.
+    const click = async (sel) => {
+      for (let was = null, i = 0; i < 40; i++) { const now = JSON.stringify(await t.center(sel)); if (now === was) break; was = now; await sleep(150) }
+      await t.click(sel)
+    }
+    // Selects a card that may be under the panel, as a link to it does.
+    const pick = (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`)
+    // Escape goes from the panel to its card first.
+    const closePanel = async () => { for (let i = 0; i < 3 && !(await t.evaluate(`document.getElementById('panel').hidden`)); i++) { await t.key('Escape', 'Escape', 27); await sleep(100) } }
+    const both = async (name) => {
+      if (!shots) return
+      await t.evaluate(`document.querySelectorAll('.toast').forEach((x) => x.remove())`)
+      for (const theme of ['light', 'dark']) {
+        await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+        await sleep(400)
+        await t.shot(`${name}-${theme}`)
+      }
+      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] })
+    }
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    await t.click('#zoom-fit')
+    await sleep(700)
+
+    // Pull requests: only real ones, made again from host and path; the other cards have nothing new.
+    assert.deepEqual([await chips('MP-04'), await chips('LN-01'), await chips('BT-01')], [['PR #12'], ['MR !7 +1'], []])
+    assert.equal(await t.evaluate(`document.querySelectorAll('.orca-chip').length`), 2)
+    assert.match(await t.evaluate(`document.querySelector('${card('LN-01')}').getAttribute('aria-label')`), /, Merge request 7 on gitlab\.example\.org$/)
+    await click(`${card('MP-04')} a.orca-chip`)
+    await t.until(`window.__opened?.length`, 'the link opened')
+    assert.deepEqual(await t.evaluate('window.__opened'), [PR])
+    assert.equal(await t.evaluate(`document.getElementById('panel').hidden`), true, 'the click on the link is not a click on the card')
+    await click(`${card('LN-01')} .card-title`)
+    await t.until(`document.querySelectorAll('#panel .orca-links a').length === 2`, 'both links in the panel')
+    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('#panel .orca-links a')].map((a) => a.href)`), [MR, PR])
+
+    // Only a ready card offers an agent; closing the dialog starts nothing.
+    await pick('BT-02')
+    await t.until(`document.querySelector('#panel .p-title')?.value === 'Compare guidance with a paper map'`, 'a blocked card')
+    assert.equal(await press('Start agent…'), false)
+    await pick('AP-04')
+    await t.until(`document.querySelector('#panel .now.s-todo')`, 'the ready card')
+    await t.evaluate(`(() => { const x = [...document.querySelectorAll('#panel button')].find((x) => x.textContent.includes('Start agent…')); x.click(); x.click() })()`)
+    await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog')
+    await sleep(300)
+    assert.equal(await t.evaluate(`document.querySelectorAll('dialog[open]').length`), 1, 'a double click opens one')
+    const form = () => t.evaluate(`(() => { const f = document.querySelector('dialog[open] form'); return { project: f.project.value, projects: [...f.project.options].map((o) => o.text), agent: f.agent.value, prompt: f.prompt.value } })()`)
+    const first = await form()
+    assert.deepEqual([first.project, first.agent, first.projects], ['app', 'claude', ['Choose a project', 'trailhead-app · /srv/code/trailhead-app', 'trailhead-web · /srv/code/trailhead-web']])
+    assert.ok(first.prompt.includes(`kanvas --board ${path.join(dir, 'kanvas.json')} show AP-04`) && !first.prompt.includes('Dim the screen'))
+    await t.key('Escape', 'Escape', 27)
+    await t.until(`!document.querySelector('dialog')`, 'closed')
+    assert.deepEqual(host.callsOf('workspace.create'), [])
+
+    // By keyboard. Without a project it does not go on; a refusal keeps what was typed.
+    create = () => { throw hostError('action_failed', 'the disk is full') }
+    assert.ok(await press('Start agent…'))
+    await enter()
+    await t.until(`document.activeElement?.closest('dialog[open]')`, 'the dialog has the focus')
+    if (shots) {
+      // What the pictures show instead of this test's temporary folder.
+      const text = first.prompt.replaceAll(dir, '/home/me/plans/trailhead')
+      await t.evaluate(`document.querySelector('dialog[open] textarea').value = ${JSON.stringify(text)}`)
+      await both('agent-dialog')
+    }
+    await t.evaluate(`document.querySelector('dialog[open] textarea').value = 'My own words'; document.querySelector('dialog[open] select').value = ''`)
+    await t.click('dialog[open] button.primary')
+    await sleep(200)
+    assert.ok(await t.evaluate(`!!document.querySelector('dialog[open]')`), 'a project is needed')
+    await t.evaluate(`document.querySelector('dialog[open] select').value = 'web'`)
+    await t.click('dialog[open] button.primary')
+    await t.until(`document.body.innerText.includes('No agent was started on AP-04: the disk is full')`, 'why it did not start')
+    assert.deepEqual(await chips('AP-04'), [])
+    await press('Start agent…')
+    await enter()
+    await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog again')
+    const again = await form()
+    assert.deepEqual([again.project, again.prompt], ['web', 'My own words'])
+    create = works
+    await t.evaluate(`document.querySelector('dialog[open] select[name=agent]').value = 'codex'`)
+    await t.click('dialog[open] button.primary')
+    await t.until(`document.querySelector('${card('AP-04')} .orca-working')`, 'the agent on its card')
+    const calls = host.callsOf('workspace.create')
+    assert.equal(calls.length, 2)
+    assert.deepEqual({ ...calls[1], name: null }, { projectId: 'web', hostId: 'local', name: null, agent: 'codex', prompt: 'My own words' })
+
+    // Its state, for eyes and for a screen reader; no other one can start; a click and a key go to its terminal.
+    assert.deepEqual(await chips('AP-04'), ['Working'])
+    assert.match(await t.evaluate(`document.querySelector('${card('AP-04')}').getAttribute('aria-label')`), /To do, agent working$/)
+    assert.equal(await t.evaluate(`document.querySelector('${card('AP-04')} button.orca-chip').getAttribute('aria-label')`), 'Agent codex is working. Go to it')
+    assert.equal(await press('Start agent…'), false)
+    await closePanel()
+    await click(`${card('AP-04')} button.orca-chip`)
+    for (let i = 0; i < 50 && !host.callsOf('terminal.focus').length; i++) await sleep(50)
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'term_1' }])
+    assert.equal(await t.evaluate(`document.getElementById('panel').hidden`), true)
+    await pick('AP-04')
+    await t.until(`document.querySelector('#panel .orca-links')`, 'its row in the panel')
+    assert.ok(await press('Go to terminal'))
+    await enter()
+    for (let i = 0; i < 50 && host.callsOf('terminal.focus').length < 2; i++) await sleep(50)
+    assert.equal(host.callsOf('terminal.focus').length, 2)
+    // The agent starts the card and links its pull request; an event of Orca says it waits.
+    agent(dir, (x) => { Object.assign(x.tasks.find((t) => t.id === 'AP-04'), { state: 'doing', started: { at: new Date().toISOString().slice(0, 19) + 'Z', by: 'codex' } }); note('AP-04', 'Dimming works between turns.\n\nPR: https://github.com/example/trailhead/pull/15')(x) })
+    agents[0].state = 'waiting'
+    await state.worker.emit('agent.status.changed', { workspaceId: 'web::/srv/code/x', workspaceListId: 'identity:wt2:local:1', paneKey: 'p', state: 'waiting', receivedAt: 1 })
+    assert.ok(state.worker.posts.some((p) => p.event === 'agents'))
+    await t.evaluate(`__orcaPost('agents', {})`)
+    await t.until(`document.querySelector('${card('AP-04')} .orca-waiting') && document.querySelector('${card('AP-04')} a.orca-chip')`, 'waiting, with its pull request, as the event says so', 1500)
+    assert.deepEqual(await chips('AP-04'), ['Waiting', 'PR #15'])
+    // Nothing goes past the card's edge, in the Graph or in the Board.
+    const inside = (sel) => t.evaluate(`(() => { const c = document.querySelector('${sel}').getBoundingClientRect(); return [...document.querySelectorAll('${sel} .card-foot > *')].every((x) => { const r = x.getBoundingClientRect(); return r.left >= c.left && r.right <= c.right && r.bottom <= c.bottom && r.width > 0 }) })()`)
+    assert.ok(await inside(card('AP-04')))
+    await both('agent-graph')
+    await closePanel()
+    await t.key('b', 'KeyB')
+    await t.until(`document.querySelectorAll('.kcard .orca-chip').length === 4`, 'the same in the Board')
+    assert.ok(await inside('.kcard[data-id="AP-04"]'))
+    await sleep(500)
+    await both('agent-board')
+    await t.key('g', 'KeyG')
+    await t.until(`!document.getElementById('graph-view').hidden`, 'graph')
+
+    // Its terminal is closed, with no event: the card says so by itself, and another agent can start from To do.
+    agents = []; terminals = []
+    agent(dir, (x) => { x.tasks.find((t) => t.id === 'AP-04').state = 'todo' })
+    await t.until(`document.querySelector('${card('AP-04')} .orca-closed')`, 'closed', 12000)
+    await pick('AP-04')
+    await t.until(`document.querySelector('#panel .orca-links')?.innerText.includes('its terminal is closed')`, 'said in the panel')
+    create = (p) => { const id = made(p); throw hostError('action_failed', `codex could not start; the workspace was created: ${id}`) }
+    assert.ok(await press('Start agent…'))
+    await enter()
+    await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog')
+    await t.click('dialog[open] button.primary')
+    await t.until(`document.querySelector('${card('AP-04')} .orca-failed')`, 'not started')
+    assert.match(await t.evaluate(`document.querySelector('#panel .orca-links').innerText`), /did not start: codex could not start; the workspace was created: identity:wt2:local:1/)
+    assert.ok(await press('Open workspace'))
+    await enter()
+    for (let i = 0; i < 50 && !host.callsOf('workspace.open').length; i++) await sleep(50)
+    assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: 'identity:wt2:local:1' }])
+    assert.ok(!/agents|workspace|identity:wt2/.test(readFileSync(path.join(dir, 'kanvas.json'), 'utf8')), 'nothing of it in kanvas.json')
+    assert.deepEqual(state.refused, [])
+    assert.deepEqual(state.problems, [])
+    assert.deepEqual(state.worker.refusals, [])
+  } finally {
+    await b.close()
+    process.env.PATH = oldPath
+    for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
   }
 })
 

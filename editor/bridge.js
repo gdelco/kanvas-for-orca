@@ -30,6 +30,7 @@
         launcher = doc.value
         folder = r.folder || ''
         if (r.selector) showSelector()
+        showAgents()
         return r
       } catch (e) {
         if (i >= 10) throw e
@@ -173,6 +174,136 @@
     try { await ask('board.create', { title: again.title, dest: again.dest }) }
     catch (e) { toast(`Could not create the board: ${e.message}`, 'error'); return page.orcaKanvasCreate(again) }
   }
+
+  // A card's agent (started from it, on this computer) and its pull request. The worker says how each agent is, as
+  // Orca tells it; nothing of this is in kanvas.json.
+  let agents = {}
+  const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started' }
+  const agentSays = (/** @type {any} */ a) => ({
+    starting: 'is starting: Orca is making its workspace',
+    working: 'is working',
+    waiting: 'is waiting for you',
+    blocked: 'is waiting for you',
+    done: 'has finished its turn',
+    open: 'has its terminal open; Orca has no status for it',
+    unknown: 'did not answer: Orca could not say how it is',
+    closed: 'is gone: its terminal is closed',
+    removed: `is gone: its workspace ${a.name} no longer exists`,
+    failed: `did not start: ${a.error}`,
+    lost: 'did not start: Orca has no workspace for it',
+  })[a.state]
+  // One that is gone says nothing on a card that is done.
+  const agentOf = (t) => { const a = agents[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
+
+  // The pull or merge requests a card links to, newest note first and then the description. The text is anyone's: only
+  // an https address with the shape of a request counts, and the link is made again from its host and path.
+  const REQUEST = /^((?:\/[\w.~%-]+)+\/(pull|pulls|pull-requests|pullrequest|merge_requests)\/(\d{1,9}))(?:\/|$)/
+  function requests(t) {
+    const found = new Map()
+    for (const text of [...(t.notes || []).map((n) => n.text).reverse(), t.desc]) {
+      for (const [raw] of String(text ?? '').matchAll(/https:\/\/[^\s<>"'`()[\]{}|\\]+/g)) {
+        let u
+        try { u = new URL(raw.replace(/[.,;:!?*_]+$/, '')) } catch { continue }
+        const m = REQUEST.exec(u.pathname)
+        if (!m || u.username || u.password) continue
+        const merge = m[2] === 'merge_requests', href = `https://${u.host}${m[1]}`
+        if (!found.has(href)) found.set(href, { href, label: merge ? `MR !${m[3]}` : `PR #${m[3]}`, says: `${merge ? 'Merge' : 'Pull'} request ${m[3]} on ${u.host}` })
+      }
+    }
+    return [...found.values()]
+  }
+
+  const goTo = async (t) => {
+    try { await ask('agent.open', { task: t.id }) } catch (e) { kanvas().toast(`Could not open the agent of ${t.id}: ${e.message}`, 'error') }
+    showAgents()
+  }
+  // Inside a card, a click or a press on these is theirs: it neither selects nor drags the card.
+  const own = (el) => { for (const type of ['pointerdown', 'click', 'dblclick']) el.addEventListener(type, (e) => e.stopPropagation()); return el }
+  const terminal = () => {
+    const el = kanvas().icon('')
+    el.firstElementChild.innerHTML = '<path d="m5 17 6-5-6-5M13 19h7"/>'
+    return el
+  }
+
+  // In the foot of a card. Tab goes from card to card, as in Kanvas; the same buttons are in the card's panel.
+  page.orcaKanvasCard = (t) => {
+    const { h } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
+    return [
+      a && own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), WORDS[a.state])),
+      pr && own(h('a', { class: 'orca-chip', tabindex: -1, draggable: 'false', href: pr.href, title: pr.href, 'aria-label': pr.says }, `${pr.label}${more.length ? ` +${more.length}` : ''}`)),
+    ]
+  }
+  page.orcaKanvasSays = (t) => { const a = agentOf(t), [pr] = requests(t); return [a && `agent ${WORDS[a.state].toLowerCase()}`, pr?.says].filter(Boolean).join(', ') || null }
+
+  // In the card's panel, under where the task stands.
+  page.orcaKanvasPanel = (t) => {
+    const { h } = kanvas(), a = agentOf(t), list = requests(t)
+    if (!a && !list.length) return null
+    return h('div', { class: 'orca-links' },
+      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent} in ${a.project} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
+        ['starting', 'removed', 'lost'].includes(a.state) ? null : h('button', { type: 'button', onclick: () => goTo(t) }, a.terminal ? 'Go to terminal' : 'Open workspace')),
+      list.map((r) => h('div', {}, h('a', { href: r.href, 'aria-label': r.says }, r.label), h('span', { class: 'grow' }, new URL(r.href).host))))
+  }
+
+  // "Start agent…", on a card that is ready and has no agent there. Nothing starts until the person confirms the
+  // project, the agent and the prompt, as shown in the dialog; the worker checks it all again.
+  page.orcaKanvasMoves = (t) => (agentOf(t)?.live ? [] : [{ label: 'Start agent…', icon: 'spark', run: () => startAgent(t.id) }])
+  // What the person chose for a card whose agent did not start, for the next try.
+  const kept = new Map()
+  async function startAgent(id) {
+    const { h, modal, toast } = kanvas()
+    let o
+    try { o = await ask('agent.options', { task: id }) } catch (e) { return toast(`Could not start an agent on ${id}: ${e.message}`, 'error') }
+    if (document.querySelector('dialog[open]')) return // a second click on "Start agent…"
+    if (!o.projects.length) return modal(`Start an agent on ${id}`, h('p', {}, 'Orca has no Git project on this computer to work in. Add one to Orca, then come back here.'), { ok: 'Close', cancel: null })
+    const was = kept.get(id) ?? o
+    const project = h('select', { name: 'project', required: true }, h('option', { value: '' }, 'Choose a project'),
+      o.projects.map((p) => h('option', { value: p.id, selected: p.id === was.project }, `${p.name} · ${p.path}`)))
+    const agent = h('select', { name: 'agent', required: true }, o.agents.map((a) => h('option', { value: a.id, selected: a.id === was.agent }, a.name)))
+    const data = await modal(`Start an agent on ${id}`, [
+      h('label', { class: 'field' }, 'Project', project),
+      h('label', { class: 'field' }, 'Agent', agent, o.detected ? null : h('span', { class: 'hint' }, 'Orca did not say which agents are installed here; these are common ones.')),
+      h('label', { class: 'field' }, 'Prompt', h('textarea', { name: 'prompt', required: true, maxlength: 4096, rows: 16, spellcheck: 'false', value: was.prompt })),
+      h('p', {}, 'Orca makes a workspace for it (a new branch and worktree) in that project, runs the project\'s setup if it has one, and starts the agent there with this prompt.'),
+    ], { ok: 'Start agent' })
+    if (!data) return
+    const chosen = Object.fromEntries(['project', 'agent', 'prompt'].map((k) => [k, String(data.get(k) ?? '')]))
+    toast(`Starting an agent on ${id}…`)
+    try {
+      const r = await ask('agent.start', { task: id, ...chosen }, undefined, 120000)
+      kept.delete(id)
+      if (r.error) toast(`The workspace ${r.workspace} was made, but its agent did not start: ${r.error}`, 'error')
+      else toast(`Agent started on ${id}, in the workspace ${r.workspace}`)
+    } catch (e) {
+      kept.set(id, chosen)
+      if (e.code === 'timeout') toast(`Orca is still making the workspace for ${id}; the card will show its agent`)
+      else toast(`No agent was started on ${id}: ${e.message}`, 'error')
+    }
+    showAgents()
+  }
+
+  // Read again when the worker says an agent changed and, while one is there, every few seconds: a closed terminal or a
+  // removed workspace sends no event.
+  async function showAgents() {
+    const now = await ask('agent.state', {}).catch(() => null)
+    if (!now || JSON.stringify(now) === JSON.stringify(agents)) return
+    agents = now
+    if (document.querySelector('.board-title')) kanvas()?.render()
+  }
+  orca.plugin.on?.('agents', () => { if (workspace) showAgents() })
+  setInterval(() => { if (document.visibilityState !== 'hidden' && Object.values(agents).some((a) => a.live)) showAgents() }, 5000)
+  document.head.append(Object.assign(document.createElement('style'), { textContent: `
+.orca-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; line-height: 16px; white-space: nowrap; text-decoration: none; }
+.card-foot:has(.orca-chip) { gap: 6px; }
+a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
+.orca-working { border-color: var(--doing); }
+.orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
+.orca-done { border-color: var(--done); }
+.orca-closed, .orca-removed, .orca-failed, .orca-lost { border-style: dashed; color: var(--muted); }
+.orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
+.orca-links > div { display: flex; align-items: center; gap: 8px; }
+.orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+.orca-links a { color: var(--accent); }` }))
 
   // Shown instead of the welcome screen, which offers browser-only ways to open a board. A board that could not be
   // read as the tab opened (Orca starting or reloading the plugin at that moment, for example) is read again: every

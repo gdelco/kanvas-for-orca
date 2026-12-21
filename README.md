@@ -32,6 +32,11 @@ that agents use to propose, start, note and finish work. This plugin opens that 
 - **Kanvas** in the status bar, with how many things wait for you across your boards (`Kanvas · 2`: agents waiting
   for your reply and tasks to review, as the board's bell counts them; each board in its tooltip), and **Open Kanvas**
   in the command palette.
+- **Start agent… on a ready card.** Choose the project, the agent and the prompt in a dialog, and confirm: Orca makes a
+  workspace there and starts the agent, which works on this card even when the board is in another project. Nothing
+  starts without that confirmation. See [docs/agents.md](docs/agents.md#start-an-agent-from-a-card).
+- **The card shows its agent and its pull request**: whether the agent you started from it is working, waiting for you
+  or finished, with a click to its terminal; and a link for each pull or merge request in its notes or description.
 - **Agents in worktrees write to the project's board.** When Orca starts an agent in a terminal, in a worktree of a
   project whose main checkout has a board, the agent gets `KANVAS_BOARD`, so the Kanvas CLI updates that board: not
   the worktree's own copy of a committed `kanvas.json`, and no `No kanvas.json found here or in any parent directory`
@@ -42,7 +47,8 @@ that agents use to propose, start, note and finish work. This plugin opens that 
 
 ## Requirements
 
-- Orca desktop **1.4.248 or newer**, with plugins turned on.
+- Orca desktop **1.4.259 or newer**, with plugins turned on. That is the first version that lets a plugin create a
+  workspace with an agent in it (**Start agent…**).
 - Project folders on this computer (local workspaces). Remote and SSH workspaces are not offered for boards.
 - Optional: the [Kanvas CLI](https://github.com/XMihura/Kanvas#quick-start) (`uv tool install kanvas-board`) for
   agents. The plugin does not need it, and does not ship or install it.
@@ -67,10 +73,12 @@ Orca shows the access the plugin asks for (below) and its fingerprint before you
    "already has the board …": choosing it only adds the `kanvas.kanvas` file that opens it in Orca.
 4. To let agents work on the board, install the Kanvas CLI and run `kanvas init` in the project. Agents then
    propose tasks; you approve them in the board, they start them, add notes and finish them for your review.
+5. Or start one yourself: on a card that is To do with all its dependencies done, choose **Start agent…** in its panel
+   or its menu.
 
 ## What it writes
 
-Only in folders you chose for a board, and in its own folder:
+In folders you chose for a board, in its own folder, and in the plugin storage Orca keeps for it:
 
 | Where | What | When |
 | --- | --- | --- |
@@ -78,8 +86,12 @@ Only in folders you chose for a board, and in its own folder:
 | `<project>/kanvas.kanvas` | A small text file that Orca opens with this plugin (an Orca file association, no data) | **Create board** or adding an existing board |
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
+| The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When you confirm **Start agent…** |
 | `~/.kanvas-for-orca/` | Agent approvals: your config and, per configured board, a registry of approvals and claims | Only if you turn agent approvals on |
 | `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Only once your approvals config exists |
+
+**Start agent…** also makes Orca create a workspace (a new branch and worktree) in the project you choose, and run that
+project's setup script if it has one, as when you create a workspace yourself. The plugin never deletes it.
 
 It never overwrites an existing file when making a board. Commit `kanvas.json`, `kanvas.kanvas` and `kanvas-files/`
 with your project if you want to share the board; nothing else needs to be kept.
@@ -87,24 +99,36 @@ with your project if you want to share the board; nothing else needs to be kept.
 ## Access and privacy
 
 The plugin runs as a **trusted worker**: Orca starts its code as a Node.js process with your user account's access to
-this computer. It uses that access only to read and write the files listed above. It asks Orca for:
+this computer. It uses that access only to read and write the files listed above, and to run the `orca` commands named
+below. It asks Orca for:
 
 - **workspace:read**, to list your projects and find the folders and boards in them;
-- **workspace:write**, to open a project and its board tab when you choose a board.
+- **workspace:write**, to open a project and its board tab when you choose a board, and to go to an agent's terminal;
+- **workspace:create** and **agent:launch**, to create the workspace and start the agent that you confirm in **Start
+  agent…**;
+- **agent:read**, to show on a card how the agent started from it is;
+- **storage:own**, to remember which agent each card has on this computer, and the last agent you chose.
 
 Orca describes these capabilities by everything they allow (for example, renaming workspaces or focusing terminals);
-the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open` and
-`statusBar.update`.
+the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open`,
+`statusBar.update`, `workspace.create`, `agents.list`, `terminal.list`, `terminal.focus` and its own storage. It calls
+`workspace.create` only when you press **Start agent** in the dialog: approving a card, YOLO, the Kanvas CLI and other
+agents never do. It asks only about the workspaces of agents started from a card, never reads what is in a terminal, and
+hears of an agent's status changes through one event, `agent.status.changed`.
 
 It also handles one hook, `agent.launch.before`, which Orca runs before it starts an agent in a terminal (not in its
 chat view). The plugin never refuses or changes the agent's command: it only adds `KANVAS_BOARD` to the environment of
-an agent started in a worktree of a local
-project with a board (see [docs/agents.md](docs/agents.md#agents-in-worktrees)). It answers within 1.5 seconds; on any
-error the launch goes on unchanged.
+an agent started in a workspace made from a card, or in a worktree of a local project with a board (see
+[docs/agents.md](docs/agents.md#agents-in-worktrees)). It answers within 1.5 seconds; on any error the launch goes on
+unchanged.
 
 The board page runs in Orca's isolated editor frame under a strict Content Security Policy: it loads nothing from the
-network and talks only to the plugin's worker. The plugin has no telemetry, makes no network requests, opens no
-terminals and runs no commands, except one, only when you configure agent approvals: `orca automations run --id
+network and talks only to the plugin's worker. Links open in your browser, after Orca asks. The plugin does not look a
+pull request up: it only recognizes the shape of its address, and says nothing of its state.
+
+The plugin has no telemetry and makes no network requests. It runs only two commands, both of Orca's own CLI, with fixed
+arguments: `orca agent installed --json` when you open the **Start agent…** dialog, to list the agents this computer has
+(the plugin API has no way to ask); and, only when you configure agent approvals, `orca automations run --id
 <your automation> --json`, to start the automation you named.
 
 ## Limits
@@ -118,6 +142,8 @@ terminals and runs no commands, except one, only when you configure agent approv
   orchestration): Orca runs its launch hook for agent terminals only. Agents in Orca's chat view, agents you start by
   hand, sessions Orca restores and ones started before updating are given the board's path instead; see
   [docs/agents.md](docs/agents.md#agents-in-orcas-chat-view-or-started-by-hand).
+- **Start agent…** works in Git projects on this computer, one agent at a time per card, and the card follows only the
+  agent started from it. That agent always runs in a terminal: Orca's plugin API cannot start one as a chat.
 - Kanvas's own server mode (`kanvas serve`), its phone access and its export are not part of this plugin; use the
   Kanvas CLI for them.
 - The page is the Kanvas 0.5.0 page. A newer Kanvas CLI keeps working as long as the board format stays the same;

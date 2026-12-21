@@ -7,6 +7,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { agents } from './agents.mjs'
 import { approvals, approvedBy, writeAtomic } from './approvals.mjs'
 
 export const BOARD = 'kanvas.json'
@@ -258,6 +259,7 @@ export default function activate(orca) {
   }
   const approved = approvals(orca, () => paint())
   stopApprovals = approved.stop
+  const started = agents(orca, { projects, withdraw: approved.withdraw })
 
   // A board an editor or the selector can show: a local workspace with a valid launcher and a kanvas.json the page
   // can read. Read only; nothing is written while boards are looked for.
@@ -335,13 +337,15 @@ export default function activate(orca) {
     if (!(await launcherOf(p.path)) || !(await readable(path.join(p.path, BOARD)))) return null
     return path.join(p.path, BOARD)
   }
+  // An agent started from a card gets that card's board, whatever project it works in.
+  const agentBoard = async (workspaceId) => (await started.boardOf(workspaceId).catch(() => null)) ?? projectBoard(workspaceId)
   orca.hooks.on('agent.launch.before', async (event, next) => {
     if (event.workspaceKind !== 'worktree' || !event.workspaceId || event.env?.KANVAS_BOARD !== undefined) return
     let timer
-    const board = await Promise.race([projectBoard(event.workspaceId).catch(() => null), new Promise((r) => { timer = setTimeout(r, 1500, null) })])
+    const board = await Promise.race([agentBoard(event.workspaceId).catch(() => null), new Promise((r) => { timer = setTimeout(r, 1500, null) })])
     clearTimeout(timer)
     if (!board) return
-    orca.log(`agent launched in workspace ${event.workspaceId}: KANVAS_BOARD set to its project's board`)
+    orca.log(`agent launched in workspace ${event.workspaceId}: KANVAS_BOARD set to its card's or project's board`)
     return next({ ...event, env: { ...event.env, KANVAS_BOARD: board } })
   })
 
@@ -370,7 +374,7 @@ export default function activate(orca) {
   // wherever the focus is.
   let opening = null
   // The last board chosen, for "Open Kanvas" from a place without a board. ponytail: in memory, so a restart of
-  // Orca forgets it; storage:own would keep it, at the price of one more permission.
+  // Orca forgets it.
   let last = null
 
   // Which board an editor shows. Orca never tells an editor its file, so the editor sends the text of the launcher
@@ -403,9 +407,23 @@ export default function activate(orca) {
     if (typeof input?.text !== 'string') throw fail('invalid_params', 'Expected the board text')
     const board = await boardOf(input)
     const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, input.text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
-    if (reply.status === 200) { await approved.saved(board, input.text, ids, panel.id); tick() }
+    if (reply.status === 200) {
+      // A card whose agent was started from the board is not announced to an automation too.
+      const has = ids.length ? await started.state(board).catch(() => ({})) : {}
+      await approved.saved(board, input.text, ids.filter((id) => !has[id.toUpperCase()]?.live), panel.id)
+      tick()
+    }
     return reply
   })
+  // Agents started from a card (agents.mjs). Only the dialog's confirmation in the editor asks for agent.start.
+  orca.panels.handle('agent.options', async (input) => {
+    const o = await started.options(await boardOf(input), input.workspace, input)
+    return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
+  })
+  orca.panels.handle('agent.start', async (input) => started.start(await boardOf(input), input))
+  orca.panels.handle('agent.state', async (input) => started.state(await boardOf(input)))
+  orca.panels.handle('agent.open', async (input) => started.open(await boardOf(input), input))
+  orca.events.on('agent.status.changed', started.changed)
   orca.panels.handle('image.read', async (input) => {
     const img = await readImage(await boardOf(input), input?.ref)
     if (!img) return null

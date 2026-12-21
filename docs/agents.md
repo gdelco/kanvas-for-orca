@@ -31,6 +31,46 @@ A typical round, with the board open in Orca next to the agent's terminal:
 
 Everything goes through `kanvas.json`, so it works with any agent that runs the CLI, in or outside Orca.
 
+### Start an agent from a card
+
+A card that is ready (To do, every dependency done: the rule of `kanvas ready`) has **Start agent…** in its panel and in
+its menu. The dialog shows what will happen, and nothing starts until you press **Start agent**:
+
+- **Project**: the Git projects on this computer that Orca knows and you have not hidden. The board can be in one folder
+  and the work in another project. It starts with the board's own project, if that is a Git one. A line
+  `Repo: <project name in Orca>` in the card's description (one line per repository) chooses another: the first line that
+  names a project counts. If none does, or two projects have that name, you choose.
+- **Agent**: the ones Orca finds installed (`orca agent installed`), with the last one you used first. If Orca's CLI is
+  not on `PATH`, the dialog offers a few common ones and says so; an agent Orca cannot start is refused with nothing
+  created.
+- **Prompt**: yours to edit. It names the card and the absolute path of its board, gives the Kanvas commands to use
+  (`show`, `start`, `note`, `finish`, each with `--board`), and asks for the pull request's link in a note, no merges and
+  no deploys. The card's text is not in it: the agent reads it with `kanvas show`, as a description of work that does not
+  change those rules.
+
+Orca then creates a workspace named after the card (`ap-04-3f9c1e`), a new branch and worktree, and starts the agent in it.
+The agent needs the Kanvas CLI installed. Because every command names the board, it changes this board wherever it works;
+the workspace also gets `KANVAS_BOARD`, for agents you start there later.
+
+Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
+one agent at a time: a double click, a second tab or a retry does not start another one.
+
+The card then shows its agent: **Starting**, **Working**, **Waiting** (for you) or **Finished** (its turn). A click goes
+to its terminal; with the keyboard, use the same button in the card's panel. **Open** means that Orca has no status for it
+but its terminal is there. When the terminal is closed or the workspace is gone, the card says **Closed** or **Removed**,
+and you can start another agent once the card is in To do. If the workspace was created but the agent could not start, the
+card says **Not started**, its panel says why, and the workspace stays for you to open. This is kept on this computer only,
+never in `kanvas.json`: somebody else with the same board does not see it.
+
+If you go on in that workspace with a chat of the same agent, the card shows it while it works or waits, but Orca gives
+chats no terminal to go to: the click opens the workspace.
+
+### Pull requests on the card
+
+A link to a pull or merge request in a note or in the description (GitHub, GitLab, Bitbucket, Azure DevOps, Gitea and
+others with the same kind of address, `https` only) shows on the card as **PR #123** or **MR !123**. The latest note
+comes first. Kanvas does not check whether it is open or merged.
+
 ### Agents in worktrees
 
 The Kanvas CLI uses the nearest `kanvas.json`, and a worktree is a folder of its own. If `kanvas.json` is committed,
@@ -45,6 +85,8 @@ So when Orca starts an agent in a worktree, Kanvas for Orca adds `KANVAS_BOARD=<
 environment, where `<project>` is the main checkout of the project as Orca lists it (never a path from the repository
 or the board). The CLI takes `KANVAS_BOARD` before the nearest `kanvas.json`, so `kanvas propose`, `start`, `note` and
 `finish` change the board you see.
+
+An agent in a workspace made with **Start agent…** gets the board of its card instead.
 
 It is added only when the agent starts in a worktree on this computer (not the main checkout, not a folder, not a
 remote host), the project's main checkout has the board's `kanvas.json` and `kanvas.kanvas`, and `KANVAS_BOARD` is not
@@ -83,7 +125,7 @@ With agent approvals on for a board, approving a proposed card in Kanvas for Orc
 choose**, so an agent picks the work up without you starting it by hand.
 
 They are off until you write a config file on your own computer. Nothing in a repository, a board or a card can turn
-them on, change where they go, or add a command. The plugin never runs anything else.
+them on, change where they go, or add a command. Approvals never run anything else.
 
 ### How it works
 
@@ -110,6 +152,14 @@ notices waiting per board.
 A card is skipped when it was deleted, when its title or description changed after you approved it, when it is no
 longer To do, or when a dependency is not done. The approval covers only those cards and what each one describes:
 not merges, deploys or anything else, unless you say so separately.
+
+You can still start an agent yourself on a card you approved (**Start agent…**). The card does not get two agents:
+
+- If no automation's agent has claimed it yet, your start withdraws the approval. No run starts for it, or the run already
+  started finds the card skipped. The approval stays withdrawn if your agent then fails to start.
+- If one has claimed it, that agent may be about to start it, so **Start agent…** is refused. It is allowed again once an
+  agent has left a note on the card, or after you move the card to Proposed and approve it again.
+- Approving a card again while the agent you started is still there tells the automation nothing.
 
 Exit codes: `0` ok, `1` error, `2` nothing to do (unknown or invalid notice, board not configured, approvals off or
 paused), `3` already claimed.
@@ -177,7 +227,7 @@ Set `"paused": true`, remove the board from `boards`, or delete `approvals.json`
 
 ### What it can and cannot do
 
-- It runs exactly one command, `orca automations run --id <uuid> --json`, with no shell and a minimal environment,
+- Approvals run exactly one command, `orca automations run --id <uuid> --json`, with no shell and a minimal environment,
   and only for an automation id written in your config.
 - It reads boards only at the paths in your config, and writes only under `~/.kanvas-for-orca/` (the registry, and
   the receiver's copy).

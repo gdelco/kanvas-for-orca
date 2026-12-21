@@ -1,6 +1,6 @@
 # Development
 
-Plain JavaScript and one TSX panel, no dependencies and no build step for Orca. You need Orca 1.4.248 or newer (for
+Plain JavaScript and one TSX panel, no dependencies and no build step for Orca. You need Orca 1.4.259 or newer (for
 the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the Node built into Orca.
 
 ## Layout
@@ -9,10 +9,11 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | --- | --- |
 | `orca-plugin.json` | The manifest (v2). |
 | `worker.mjs` | The plugin's worker: finds boards, reads and writes `kanvas.json` with the CLI's lock, images, the board menu, New board, Open Kanvas, the status bar item. |
+| `agents.mjs` | Agents started from a card: what the dialog offers, the launch, and each card's agent. |
 | `approvals.mjs` | Optional agent approvals (docs/agents.md), and the agent's receiver CLI. |
 | `panel.tsx` | The **Kanvas** sidebar panel (Orca components). |
 | `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
-| `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board. |
+| `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board, Start agent…, a card's agent and pull request. |
 | `build.mjs` | Rebuilds `editor/kanvas.html` from the pinned upstream page. |
 | `tools/images.mjs` | Draws `images/icon.png` and `images/cover.png` (from `tools/cover-graph.png`). |
 | `test/` | Tests and the made-up sample board (`test/fixtures/trailhead.json`). |
@@ -58,20 +59,25 @@ orca plugin test .              # every test/*.test.mjs
   claim once, revalidation, the exact `orca automations run` arguments (with a fake `orca` program), and the
   fallback that polls the configured board when its folder cannot be watched (`fs.watch` replaced, nothing exhausted),
   and the receiver's copy in the config folder, run directly and through a linked home folder.
+- `test/agents.test.mjs`: agents started from a card, against a stand-in Orca that names a worktree and a terminal
+  differently in each place and after a restart: what the dialog offers, cards and projects refused, one agent per card,
+  a launch cut short, a workspace without its agent, closed terminals, approvals waiting or claimed, and with `KANVAS_PY`
+  the prompt's own commands from another project.
 - `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
 - `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the
   worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
-  approvals, the board menu, switching boards, New board, a hidden tab of a copied board that waits to be shown, and a
-  tab whose first read is lost while the plugin restarts (it recovers by itself, with Open Kanvas or with Try again; a
-  tab with its board open keeps its unsaved text). Skipped without Chromium.
+  approvals, the board menu, switching boards, New board, a hidden tab of a copied board that waits to be shown, a tab
+  whose first read is lost while the plugin restarts (it recovers by itself, with Open Kanvas or with Try again; a tab
+  with its board open keeps its unsaved text), Start agent… and what a card shows of its agent and its pull request.
+  Skipped without Chromium.
 
 Environment variables:
 
 | Variable | Effect |
 | --- | --- |
 | `CHROME=/path/to/chromium` | The browser for `ui.test.mjs`, when it is not in a usual place. |
-| `KANVAS_PY=/path/to/kanvas.py` | Also checks lock and format compatibility with the Kanvas CLI, and agents in a git worktree (`kanvas.py` from Kanvas v0.5.0, for example `.agents/skills/kanvas/kanvas.py` after `kanvas init`). Without it those tests are skipped. |
-| `KANVAS_UI_SHOTS=/some/dir` | Also saves the listing screenshots (1600×1000, dark theme) there, and the cover's Graph (`cover-graph.png`, 1272×834). |
+| `KANVAS_PY=/path/to/kanvas.py` | Also checks lock and format compatibility with the Kanvas CLI, and agents in a git worktree or in another project (`kanvas.py` from Kanvas v0.5.0, for example `.agents/skills/kanvas/kanvas.py` after `kanvas init`). Without it those tests are skipped. |
+| `KANVAS_UI_SHOTS=/some/dir` | Also saves the listing screenshots (1600×1000, dark theme) there, the cover's Graph (`cover-graph.png`, 1272×834), and a card's agent and its dialog, light and dark (`agent-*.png`). |
 
 The tests never read or write your own boards or `~/.kanvas-for-orca`: they use temporary folders and set
 `KANVAS_FOR_ORCA_HOME` to a temporary one.

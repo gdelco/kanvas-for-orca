@@ -65,9 +65,16 @@ export const PATCHES = [
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, modal, toast, icon, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {`],
+  // A card's agent and pull request (bridge.js): in the foot of the card, in what a screen reader says for it, and
+  // in its panel; "Start agent…" next to Start on a card that is ready.
+  ['return h("div", { class: "card-foot" }, left, notes ?', 'return h("div", { class: "card-foot" }, left, orcaKanvasCard(t), notes ?'],
+  ['LABEL[vs], who || null).join(", ");', 'LABEL[vs], who || null, orcaKanvasSays(t)).join(", ");'],
+  ['      nowCard(t, vs, ro, top),', '      nowCard(t, vs, ro, top),\n      orcaKanvasPanel(t),'],
+  ['case "todo": return [{ label: "Start", icon: "play", run: to("doing"), to: "doing", primary: true }',
+    'case "todo": return [{ label: "Start", icon: "play", run: to("doing"), to: "doing", primary: true }, ...orcaKanvasMoves(t)'],
 ]
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')

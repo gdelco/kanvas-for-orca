@@ -1,5 +1,5 @@
 {
   "extends": "./.orca/types/tsconfig.json",
   "compilerOptions": { "allowJs": true, "checkJs": true, "strict": false },
-  "include": ["worker.mjs", "approvals.mjs", "build.mjs", "panel.tsx", "editor/bridge.js"]
+  "include": ["worker.mjs", "agents.mjs", "approvals.mjs", "build.mjs", "panel.tsx", "editor/bridge.js"]
 }
