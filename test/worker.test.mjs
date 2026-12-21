@@ -319,7 +319,7 @@ test('Open Kanvas from a bot chat, a folder without board, a remote or no worksp
     assert.equal(await w.command('open'), 'Kanvas: Alpha', `focus ${focus}`)
     assert.deepEqual(shown(w), opens('first'))
     assert.match(w.logs.at(-1), /^Open Kanvas: first board, selector open$/)
-    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), { id: 'open', tone: 'neutral', tooltip: 'Kanvas: choose a board or make one' })
+    assert.deepEqual(w.host.callsOf('statusBar.update').at(-1), { id: 'open', text: 'Kanvas', tone: 'neutral', tooltip: 'Kanvas: choose a board or make one' })
     // Once another board is chosen, it is the one shown from places without a board.
     await w.request('board.open', { target: 'other' })
     assert.equal(await w.command('open'), 'Kanvas: Other')
@@ -449,4 +449,214 @@ test('creating never replaces a file nor follows a link, and leaves nothing half
   await assert.rejects(main.createBoard(dir, 'X'), /already has/)
   assert.deepEqual([files(dir), files(outside)], [['kanvas.kanvas'], []])
   for (const d of [dir, outside]) rmSync(d, { recursive: true })
+})
+
+// Agents in worktrees: the agent.launch.before hook points the Kanvas CLI at the project's board.
+const git = (dir, ...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'init.defaultBranch=main', ...args], { cwd: dir, encoding: 'utf8' })
+async function launcher(project, tree, { results = {}, projectBoard = true } = {}) {
+  const host = mockHost({
+    results: {
+      'workspace.list': { workspaces: [
+        { id: 'main', kind: 'worktree', projectId: 'p', name: 'main', path: project, branch: 'main', hostId: 'local' },
+        { id: 'tree', kind: 'worktree', projectId: 'p', name: 'feature', path: tree, branch: 'feature', hostId: 'local' },
+        { id: 'ssh', kind: 'worktree', projectId: 'p', name: 'remote', path: tree, branch: 'feature', hostId: 'ssh:box' },
+        { id: 'loose', kind: 'worktree', projectId: 'q', name: 'other', path: tree, branch: 'x', hostId: 'local' },
+      ], truncated: false },
+      'project.list': { projects: [{ id: 'p', name: 'trailhead', kind: 'git', hostId: 'local', path: project }, { id: 'q', name: 'empty', kind: 'git', hostId: 'local', path: projectBoard ? tree + '-none' : project }], truncated: false },
+      'statusBar.update': { ok: true },
+      ...results,
+    },
+  })
+  return mountWorker(main, { host, hooks: ['agent.launch.before'] })
+}
+const launch = (workspaceId, extra = {}) => ({ agent: 'claude', workspaceId, workspaceKind: 'worktree', command: 'claude', env: {}, ...extra })
+
+test('an agent launched in a worktree gets KANVAS_BOARD: the board of its project, from what Orca says of the project', async () => {
+  const project = workspace(), tree = workspace()
+  writeFileSync(path.join(tree, 'kanvas.kanvas'), 'another launcher')
+  const w = await launcher(project, tree)
+  const fire = (event) => w.hooks.fire('agent.launch.before', event)
+  const env = (d) => (d.kind === 'continue' ? d.event.env : d)
+  assert.deepEqual(env(await fire(launch('tree', { env: { OTHER: '1' } }))), { OTHER: '1', KANVAS_BOARD: path.join(project, 'kanvas.json') })
+  assert.match(w.logs.at(-1), /^agent launched in workspace tree: KANVAS_BOARD set/)
+  // Left as it comes: one already set, the main checkout, a folder, no workspace, a remote one, a project without board.
+  assert.deepEqual(env(await fire(launch('tree', { env: { KANVAS_BOARD: '/elsewhere/kanvas.json' } }))), { KANVAS_BOARD: '/elsewhere/kanvas.json' })
+  for (const event of [launch('main'), launch('tree', { workspaceKind: 'folder' }), launch(null, { workspaceKind: null }), launch('ssh'), launch('loose'), launch('gone')]) {
+    assert.deepEqual(await fire(event), { kind: 'continue', event }, JSON.stringify(event))
+  }
+  // A project whose own folder has no valid board (a missing launcher, a board that cannot be read): nothing either.
+  for (const [name, text] of [['kanvas.kanvas', null], ['kanvas.json', '{ not json']]) {
+    const p = workspace(), w2 = await launcher(p, tree)
+    if (text === null) rmSync(path.join(p, name)); else writeFileSync(path.join(p, name), text)
+    assert.deepEqual(await w2.hooks.fire('agent.launch.before', launch('tree')), { kind: 'continue', event: launch('tree') }, name)
+    rmSync(p, { recursive: true })
+  }
+  assert.deepEqual(w.refusals, [])
+  for (const d of [project, tree]) rmSync(d, { recursive: true })
+})
+
+test('the launch hook never refuses nor holds a launch: a host error or a slow host lets it go on unchanged', async () => {
+  const project = workspace(), tree = workspace()
+  for (const results of [{ 'workspace.list': () => { throw hostError('unavailable') } }, { 'workspace.list': () => new Promise((r) => setTimeout(r, 2500, { workspaces: [], truncated: false })) }]) {
+    const w = await launcher(project, tree, { results })
+    assert.deepEqual(await w.hooks.fire('agent.launch.before', launch('tree')), { kind: 'continue', event: launch('tree') })
+    // The hook answered by itself: Orca's 2 s deadline was not reached (a timeout lands in the logs).
+    assert.deepEqual(w.logs.filter((l) => /timed out|skipped/.test(l)), [])
+  }
+  for (const d of [project, tree]) rmSync(d, { recursive: true })
+})
+
+// The whole case with the real Kanvas CLI 0.5.0, in a temporary git repository and a worktree made before the plugin
+// starts: with kanvas.json committed (the worktree has its own copy, which the CLI took) and not committed (the
+// worktree has none, and the CLI found no board at all).
+for (const committed of [true, false]) {
+  test(`agents in a git worktree write to the main board with the Kanvas CLI 0.5.0, board ${committed ? 'committed' : 'not in git'}`, { skip: noCli }, async () => {
+    const project = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-repo-')), tree = project + '-feature', state = project + '-state'
+    git(project, 'init', '-q')
+    writeFileSync(path.join(project, 'README.md'), 'A project\n')
+    writeFileSync(path.join(project, 'kanvas.json'), readFileSync(SAMPLE))
+    writeFileSync(path.join(project, 'kanvas.kanvas'), L)
+    git(project, 'add', committed ? '.' : 'README.md')
+    git(project, 'commit', '-q', '-m', 'start')
+    git(project, 'worktree', 'add', '-q', '-b', 'feature', tree)
+    const treeFiles = files(tree)
+    assert.equal(treeFiles.includes('kanvas.json'), committed)
+    const propose = (env, title) => {
+      try {
+        return execFileSync('python3', ['-I', KANVAS_PY, '--as', 'claude', 'propose', 'MP', title], { cwd: tree, encoding: 'utf8', stdio: 'pipe',
+          env: { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== 'KANVAS_BOARD')), PYTHONDONTWRITEBYTECODE: '1', KANVAS_STATE_DIR: state, ...env } })
+      } catch (e) { return `${e.stdout}${e.stderr}` }
+    }
+    const titles = (dir) => JSON.parse(readFileSync(path.join(dir, 'kanvas.json'), 'utf8')).tasks.map((t) => t.title)
+    // The failure, without KANVAS_BOARD: the worktree's own copy changes, or there is no board at all.
+    const out = propose({}, 'Proposed without the hook')
+    if (committed) assert.ok(titles(tree).includes('Proposed without the hook'))
+    else assert.match(out, /No kanvas\.json found here or in any parent directory/)
+    assert.ok(!titles(project).includes('Proposed without the hook'))
+    // The plugin starts now; the hook gives the agent launched in that worktree the main board.
+    const w = await launcher(project, tree)
+    const d = await w.hooks.fire('agent.launch.before', launch('tree'))
+    assert.equal(d.kind, 'continue')
+    assert.deepEqual(d.event.env, { KANVAS_BOARD: path.join(project, 'kanvas.json') })
+    const before = committed ? readFileSync(path.join(tree, 'kanvas.json')) : null
+    propose(d.event.env, 'Proposed with the hook')
+    assert.ok(titles(project).includes('Proposed with the hook'))
+    // Nothing written in the worktree: its copy (if any) as it was, no new file.
+    assert.deepEqual(files(tree), treeFiles)
+    if (committed) assert.deepEqual(readFileSync(path.join(tree, 'kanvas.json')), before)
+    for (const dir of [tree, project, state]) rmSync(dir, { recursive: true, force: true })
+  })
+}
+
+// The status bar item counts what waits for the person on every board offered, with no Kanvas tab open.
+const until = async (fn, what, ms = 8000) => {
+  for (const end = Date.now() + ms; ; await new Promise((r) => setTimeout(r, 50))) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`)
+  }
+}
+const item = (w) => w.host.callsOf('statusBar.update').at(-1)
+
+test('the status bar item counts what waits on the boards offered, per board in its tooltip, kept up to date', async () => {
+  const a = workspace(), b = boardDir('B launcher', { title: 'Beta' })
+  writeFileSync(path.join(a, 'kanvas.kanvas'), 'A launcher')
+  const w = await opener([ws('A', a), ws('B', b)], ctx('A'))
+  await until(() => item(w)?.text === 'Kanvas · 2', 'Kanvas · 2')
+  assert.deepEqual(item(w), { id: 'open', tone: 'neutral', text: 'Kanvas · 2', tooltip: 'Kanvas: 2 waiting for you (Trailhead: 1 waiting for your reply, 1 to review)' })
+  // An agent finishes a task on the other board (no tab open): it shows within a few seconds.
+  const beta = JSON.parse(readFileSync(path.join(b, 'kanvas.json'), 'utf8'))
+  beta.tasks.push({ id: 'BT-01', title: 'Done by an agent', state: 'review' })
+  writeFileSync(path.join(b, 'kanvas.json'), JSON.stringify(beta))
+  await until(() => item(w)?.text === 'Kanvas · 3', 'Kanvas · 3', main.COUNT_MS * 3)
+  assert.match(item(w).tooltip, /^Kanvas: 3 waiting for you \(Beta: 1 to review; Trailhead: 1 waiting for your reply, 1 to review\)$/)
+  // Nothing left: just Kanvas.
+  writeFileSync(path.join(a, 'kanvas.json'), JSON.stringify({ kanvas: 1, title: 'A', groups: [], tasks: [] }))
+  writeFileSync(path.join(b, 'kanvas.json'), JSON.stringify({ kanvas: 1, title: 'Beta', groups: [], tasks: [] }))
+  await until(() => item(w)?.text === 'Kanvas', 'Kanvas', main.COUNT_MS * 3)
+  assert.deepEqual(item(w), { id: 'open', tone: 'neutral', text: 'Kanvas', tooltip: 'Kanvas: choose a board or make one' })
+  assert.deepEqual(w.refusals, [])
+  w.deactivate()
+  for (const d of [a, b]) rmSync(d, { recursive: true })
+})
+
+test('the count never hides a warning: Open Kanvas failures and invalid approval configs keep their tooltip until cleared', async () => {
+  let refuse = true
+  const dir = workspace()
+  const w = await opener([ws('ws1', dir)], null, { 'editor.open': () => { if (refuse) throw hostError('action_failed', 'renderer_unavailable'); return { opened: true } } })
+  await until(() => item(w)?.text === 'Kanvas · 2', 'the count')
+  await assert.rejects(w.command('open'), /renderer_unavailable/)
+  assert.deepEqual([item(w).text, item(w).tone], ['Kanvas · 2', 'warning'])
+  assert.match(item(w).tooltip, /could not open: renderer_unavailable/)
+  // An agent's change recounts, and the warning stays.
+  const sample = JSON.parse(readFileSync(path.join(dir, 'kanvas.json'), 'utf8'))
+  sample.tasks.find((t) => t.state === 'review').state = 'done'
+  writeFileSync(path.join(dir, 'kanvas.json'), JSON.stringify(sample))
+  await until(() => item(w)?.text === 'Kanvas · 1', 'Kanvas · 1', main.COUNT_MS * 3)
+  assert.equal(item(w).tone, 'warning')
+  refuse = false
+  await w.command('open')
+  assert.deepEqual([item(w).text, item(w).tone], ['Kanvas · 1', 'neutral'])
+  assert.match(item(w).tooltip, /^Kanvas: 1 waiting for you/)
+  w.deactivate()
+  // An invalid approvals config: its warning comes first, and the count still shows.
+  const config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
+  writeFileSync(config, '{ "version": 2 }')
+  try {
+    const w2 = await opener([ws('ws1', dir)], null)
+    await until(() => item(w2)?.tone === 'warning' && item(w2)?.text === 'Kanvas · 1', 'warning with the count')
+    assert.match(item(w2).tooltip, /agent approvals are off because the config is not valid/)
+    w2.deactivate()
+  } finally { rmSync(config) }
+  rmSync(dir, { recursive: true })
+})
+
+test('with no board, Open Kanvas says where to make one until a board is there, then the item counts again', async () => {
+  const bare = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-')), list = [ws('bare', bare)]
+  const w = await opener(list, null)
+  assert.match(await w.command('open'), /^No Kanvas board yet/)
+  assert.equal(item(w).tone, 'accent')
+  writeFileSync(path.join(bare, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(bare, 'kanvas.kanvas'), L)
+  await w.request('boards.list', {}) // the list is read again (here at once, else within a minute)
+  await until(() => item(w)?.text === 'Kanvas · 2', 'the count', main.COUNT_MS * 3)
+  assert.equal(item(w).tone, 'neutral')
+  w.deactivate()
+  rmSync(bare, { recursive: true })
+})
+
+// The page's own definition (waitingIn in editor/kanvas.html, with what it uses), taken from the shipped page.
+function pageWaiting() {
+  const page = readFileSync(path.join(here, '..', 'editor', 'kanvas.html'), 'utf8')
+  const pick = (start) => {
+    const at = page.indexOf(start)
+    assert.ok(at >= 0 && page.indexOf(start, at + 1) < 0, `once in the page: ${start}`)
+    return page.slice(at, start.startsWith('function') ? page.indexOf('\n}\n', at) + 2 : page.indexOf('\n', at))
+  }
+  const code = ['const isObj =', 'function normalize(', 'const QUESTION =', 'function openQuestion(', 'function waitingIn('].map(pick).join('\n')
+  const waitingIn = new Function(`${code}\nreturn (b) => waitingIn(normalize(b));`)()
+  return (b) => { const w = waitingIn(structuredClone(b)); return { asks: w.filter((x) => x.state === 'ask').length, reviews: w.filter((x) => x.state === 'review').length } }
+}
+
+test('the status bar counts what the page bell counts: the same definition on the sample board and its edge cases', () => {
+  const sample = JSON.parse(readFileSync(SAMPLE, 'utf8'))
+  const at = '2026-01-01T00:00:00Z', q = (by, text = 'Question: which trail?') => ({ at, by, text })
+  const cases = [
+    { state: 'doing', notes: [q('claude')] },
+    { state: 'doing', notes: [q('human')] },
+    { state: 'doing', notes: [q('claude'), { at, by: 'human', text: 'East one' }] },
+    { state: 'doing', notes: [q('claude', 'question: lower case')] },
+    { state: 'doing', notes: [q('claude'), 'junk'] },
+    { state: 'doing', notes: [q(undefined)] },
+    { state: 'doing' },
+    { notes: [q('claude')] },
+    { state: 'todo', notes: [q('claude')] },
+    { state: 'review' },
+    { state: 'review', notes: [q('claude')] },
+    { state: 'done', notes: [q('claude')] },
+  ]
+  const boards = [sample, ...cases.map((x, i) => ({ kanvas: 1, title: `case ${i}`, groups: [], tasks: [{ id: `T-${i + 1}`, title: 'Case', ...x }, { id: 'T-99', title: 'Other', state: 'review' }, 'junk'] }))]
+  const page = pageWaiting()
+  assert.deepEqual(boards.map((b) => main.waiting(b)), boards.map(page))
+  assert.deepEqual(main.waiting(sample), { asks: 1, reviews: 1 }, 'the bell of the sample shows 2 (ui.test.mjs)')
 })

@@ -4,7 +4,7 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -90,7 +90,8 @@ test('off by default: with no config an Approve only changes the board; nothing 
     assert.deepEqual(readdirSync(dir).sort(), ['kanvas.json', 'kanvas.kanvas'], 'nothing new in the project')
     assert.match(w.logs.join('\n'), /approved AP-03: agent approvals are off for this board/)
     assert.deepEqual(t.calls(), [])
-    assert.deepEqual(await w.request('approvals.status', {}), { state: 'off', config: path.join(t.home, 'approvals.json'), error: null, boards: [], receiver: path.join(here, '..', 'approvals.mjs') })
+    assert.deepEqual(await w.request('approvals.status', {}), { state: 'off', config: path.join(t.home, 'approvals.json'), error: null, boards: [], receiver: path.join(t.home, 'approvals.mjs') })
+    assert.deepEqual(readdirSync(t.home), [], 'no receiver copy either while approvals are not configured')
     assert.deepEqual((await approvals.cli(['pending', '--board', path.join(dir, 'kanvas.json')])).out, [])
   } finally { await t.cleanup() }
 })
@@ -307,3 +308,25 @@ for (const how of ['throws', 'fails later']) {
     }
   })
 }
+
+test('the receiver has a path that stays across versions: a copy in the config folder, kept up to date, run through links too', { timeout: 30000 }, async () => {
+  const t = setup()
+  try {
+    const dir = t.board(), installed = path.join(here, '..', 'approvals.mjs'), stable = path.join(t.home, 'approvals.mjs')
+    t.config({ version: 1, boards: [{ board: path.join(dir, 'kanvas.json'), automation: AUTOMATION_A }], orcaCli: t.fake })
+    // A copy left by an earlier version is replaced when the worker starts, in one step.
+    writeFileSync(stable, '// an earlier version\n')
+    const w = await worker([dir])
+    await until(() => existsSync(stable) && readFileSync(stable).equals(readFileSync(installed)), 'the copy up to date')
+    assert.deepEqual(readdirSync(t.home).filter((f) => f.endsWith('.tmp')), [])
+    assert.equal((await w.request('approvals.status', {})).receiver, stable)
+    // As an agent runs it: the copy, the copy through a linked home folder (/home -> /var/home), the installed file.
+    const link = t.home + '-link'
+    symlinkSync(t.home, link)
+    const run = (file, home = t.home) => new Promise((resolve) => execFile(process.execPath, [file, 'pending', '--board', path.join(dir, 'kanvas.json')], { env: { ...process.env, KANVAS_FOR_ORCA_HOME: home } }, (err, out) => resolve({ code: err?.code ?? 0, out })))
+    for (const [file, home] of [[stable, t.home], [path.join(link, 'approvals.mjs'), link], [installed, t.home]]) {
+      assert.deepEqual(await run(file, home), { code: 0, out: '[]\n' }, file)
+    }
+    rmSync(link)
+  } finally { await t.cleanup() }
+})

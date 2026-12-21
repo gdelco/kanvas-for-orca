@@ -29,7 +29,13 @@ that agents use to propose, start, note and finish work. This plugin opens that 
   projects, each in its own tab. Two boards with the same task ids never mix.
 - **New board…** from that menu or from the **Kanvas** panel in the right sidebar, in any folder Orca knows. This is
   also how you make your first board: no file has to exist first.
-- **Kanvas** in the status bar and **Open Kanvas** in the command palette.
+- **Kanvas** in the status bar, with how many things wait for you across your boards (`Kanvas · 2`: agents waiting
+  for your reply and tasks to review, as the board's bell counts them; each board in its tooltip), and **Open Kanvas**
+  in the command palette.
+- **Agents in worktrees write to the project's board.** When Orca starts an agent in a worktree of a project whose main
+  checkout has a board, the agent gets `KANVAS_BOARD`, so the Kanvas CLI updates that board: not the worktree's own
+  copy of a committed `kanvas.json`, and no `No kanvas.json found here or in any parent directory` error when it is not
+  committed. See [docs/agents.md](docs/agents.md#agents-in-worktrees).
 - **Optional agent approvals**, off until you configure them: when you approve a proposed card, an Orca automation of
   yours can pick it up. See [docs/agents.md](docs/agents.md).
 
@@ -72,6 +78,7 @@ Only in folders you chose for a board, and in its own folder:
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
 | `~/.kanvas-for-orca/` | Agent approvals: your config and, per configured board, a registry of approvals and claims | Only if you turn agent approvals on |
+| `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Only once your approvals config exists |
 
 It never overwrites an existing file when making a board. Commit `kanvas.json`, `kanvas.kanvas` and `kanvas-files/`
 with your project if you want to share the board; nothing else needs to be kept.
@@ -88,6 +95,11 @@ Orca describes these capabilities by everything they allow (for example, renamin
 the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open` and
 `statusBar.update`.
 
+It also handles one hook, `agent.launch.before`, which Orca runs before it starts an agent. The plugin never refuses or
+changes the agent's command: it only adds `KANVAS_BOARD` to the environment of an agent started in a worktree of a local
+project with a board (see [docs/agents.md](docs/agents.md#agents-in-worktrees)). It answers within 1.5 seconds; on any
+error the launch goes on unchanged.
+
 The board page runs in Orca's isolated editor frame under a strict Content Security Policy: it loads nothing from the
 network and talks only to the plugin's worker. The plugin has no telemetry, makes no network requests, opens no
 terminals and runs no commands, except one, only when you configure agent approvals: `orca automations run --id
@@ -97,6 +109,14 @@ terminals and runs no commands, except one, only when you configure agent approv
 
 - One board per project folder: the `kanvas.json` at its root (the main checkout of a repository; worktrees of the
   same repository share it).
+- `KANVAS_BOARD` reaches only agents that Orca starts (a new tab, a new workspace, the CLI, automations,
+  orchestration). An agent you start by hand in a terminal, a session Orca restores, and one started before updating
+  still use the nearest `kanvas.json` (or find none): there, run this in the worktree before starting the agent (bash
+  or zsh):
+
+  ```bash
+  export KANVAS_BOARD="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/kanvas.json"
+  ```
 - Kanvas's own server mode (`kanvas serve`), its phone access and its export are not part of this plugin; use the
   Kanvas CLI for them.
 - The page is the Kanvas 0.5.0 page. A newer Kanvas CLI keeps working as long as the board format stays the same;

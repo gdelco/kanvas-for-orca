@@ -25,7 +25,12 @@ const FILE_REF_RE = /^kanvas-files\/([0-9a-f]{16})\.(png|jpg|gif|webp)$/
 const TYPES = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
 // Answers to the editor must stay under Orca's 1 MiB per message: images travel in base64 chunks of this many bytes.
 export const CHUNK = 512 * 1024
+const NONE = 'No Kanvas board yet. Open the Kanvas panel in the right sidebar and choose New board to make the first one'
 const ITEM = { id: 'open', tone: 'neutral', tooltip: 'Kanvas: choose a board or make one' }
+// The status bar count: a stat of each offered board this often, and the list of boards read again every LIST_MS.
+// ponytail: polling, no watchers (they once ran out, EMFILE); a few stats every 3 s cost next to nothing.
+export const COUNT_MS = 3000
+const LIST_MS = 60000
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 export const etagOf = (data) => `"${createHash('sha1').update(data).digest('hex').slice(0, 20)}"`
@@ -46,6 +51,27 @@ export function structuralErrors(board) {
     if (!STATES.includes(t.state)) errors.push(`${t.id}: unknown state '${t.state}' (use one of ${STATES.join(', ')})`)
   }
   return errors
+}
+
+/** What waits for the human on a board, as the page's bell counts it (waitingIn in editor/kanvas.html): agents
+ *  waiting for a reply (a task in progress whose last note, not the human's, starts with "Question:"), and tasks to
+ *  review. ui.test.mjs checks both give the same on the sample board. */
+export function waiting(board) {
+  const tasks = Array.isArray(board?.tasks) ? board.tasks.filter((t) => t && typeof t === 'object') : []
+  const asks = tasks.filter((t) => {
+    const last = (t.state || 'todo') === 'doing' && Array.isArray(t.notes) ? t.notes.filter((n) => n && typeof n === 'object').at(-1) : null
+    return !!last && last.by !== 'human' && String(last.text || '').startsWith('Question:')
+  }).length
+  return { asks, reviews: tasks.filter((t) => t.state === 'review').length }
+}
+
+/** The status bar item for what waits on the boards offered: `Kanvas · 3`, each board in the tooltip. */
+export function countItem(counts) {
+  const n = counts.reduce((s, c) => s + c.asks + c.reviews, 0)
+  if (!n) return { ...ITEM, text: 'Kanvas' }
+  const what = (c) => [c.asks && `${c.asks} waiting for your reply`, c.reviews && `${c.reviews} to review`].filter(Boolean).join(', ')
+  const lines = counts.filter((c) => c.asks + c.reviews).map((c) => `${c.label}: ${what(c)}`)
+  return { id: 'open', tone: 'neutral', text: `Kanvas · ${n}`, tooltip: `Kanvas: ${n} waiting for you (${lines.join('; ')})` }
 }
 
 /** kanvas.py locked(): a lock file next to the real board, broken when a crashed writer left it. */
@@ -211,14 +237,23 @@ async function readable(file) {
   } catch { return null }
 }
 
-let stopApprovals = null
-export function deactivate() { stopApprovals?.(); stopApprovals = null }
+let stopApprovals = null, counter = null
+export function deactivate() { stopApprovals?.(); stopApprovals = null; clearInterval(counter); counter = null }
 
 export default function activate(orca) {
   const call = (method, params) => orca.host.call(method, params)
   const localWorkspaces = async () => (await call('workspace.list')).workspaces.filter((w) => (!w.hostId || w.hostId === 'local') && path.isAbsolute(w.path))
   const projects = async () => (orca.host.has('project.list') ? (await call('project.list').catch(() => null))?.projects ?? [] : [])
-  const approved = approvals(orca, (item) => call('statusBar.update', item ?? ITEM).catch(() => {}))
+  // The status bar item: an approval warning first, then what Open Kanvas last said went wrong, else the count.
+  const NONE_NOTE = { tone: 'accent', tooltip: `Kanvas: ${NONE}` }
+  let count = { ...ITEM, text: 'Kanvas' }, note = null, shown = null
+  const paint = () => {
+    const item = { ...count, ...(approved.item() ?? note ?? {}) }
+    if (JSON.stringify(item) === shown) return
+    shown = JSON.stringify(item)
+    call('statusBar.update', item).catch(() => { shown = null })
+  }
+  const approved = approvals(orca, () => paint())
   stopApprovals = approved.stop
 
   // A board an editor or the selector can show: a local workspace with a valid launcher and a kanvas.json the page
@@ -239,8 +274,67 @@ export default function activate(orca) {
     const [local, list] = await Promise.all([localWorkspaces(), projects()])
     const hidden = new Set(list.filter((p) => p.hidden).map((p) => p.id))
     const found = (await Promise.all(local.filter((w) => !hidden.has(w.projectId)).map(entry))).filter(Boolean)
-    return pickBoards(found, { roots: new Map(list.map((p) => [p.id, p.path])) })
+    offered = pickBoards(found, { roots: new Map(list.map((p) => [p.id, p.path])) })
+    listed = Date.now()
+    return offered
   }
+
+  // What waits for the person on the boards offered, kept in the status bar item even with no Kanvas tab open: each
+  // board is read again only when its size or time changed.
+  let offered = null, listed = 0
+  const seen = new Map()
+  async function recount() {
+    const list = !offered || Date.now() - listed > LIST_MS ? await boards() : offered
+    const counts = []
+    for (const b of list) {
+      const file = path.join(b.path, BOARD)
+      const st = await fs.stat(file).catch(() => null)
+      if (!st) continue
+      const key = `${st.size}:${st.mtimeMs}:${st.ino}`
+      let c = seen.get(file)
+      if (c?.key !== key) {
+        const board = await readable(file)
+        c = { key, ...(board ? waiting(board) : { asks: 0, reviews: 0 }) }
+        seen.set(file, c)
+      }
+      counts.push({ label: b.label, asks: c.asks, reviews: c.reviews })
+    }
+    count = countItem(counts)
+    if (note === NONE_NOTE && list.length) note = null // a board was made since
+    paint()
+  }
+  let counting = false
+  const tick = () => {
+    if (counting) return
+    counting = true
+    recount().catch(() => {}).finally(() => { counting = false })
+  }
+  tick()
+  counter = setInterval(tick, COUNT_MS)
+  counter.unref?.()
+
+  // Agents started in a worktree of a project with a board write to that board, not to the worktree's own copy of
+  // kanvas.json: the Kanvas CLI takes KANVAS_BOARD before the nearest kanvas.json. The board is the one at the
+  // project's own folder as Orca lists it, never a path read from a repository or a board. The hook never refuses a
+  // launch and never holds it long: with any doubt, an error or after 1.5 s, the launch goes on unchanged.
+  async function projectBoard(workspaceId) {
+    const [{ workspaces }, list] = await Promise.all([call('workspace.list'), projects()])
+    const w = workspaces.find((x) => x.id === workspaceId)
+    const p = w && list.find((x) => x.id === w.projectId)
+    if (!p || (w.hostId && w.hostId !== 'local') || (p.hostId && p.hostId !== 'local') || !path.isAbsolute(w.path) || !path.isAbsolute(p.path)) return null
+    if ((await fs.realpath(w.path)) === (await fs.realpath(p.path))) return null
+    if (!(await launcherOf(p.path)) || !(await readable(path.join(p.path, BOARD)))) return null
+    return path.join(p.path, BOARD)
+  }
+  orca.hooks.on('agent.launch.before', async (event, next) => {
+    if (event.workspaceKind !== 'worktree' || !event.workspaceId || event.env?.KANVAS_BOARD !== undefined) return
+    let timer
+    const board = await Promise.race([projectBoard(event.workspaceId).catch(() => null), new Promise((r) => { timer = setTimeout(r, 1500, null) })])
+    clearTimeout(timer)
+    if (!board) return
+    orca.log(`agent launched in workspace ${event.workspaceId}: KANVAS_BOARD set to its project's board`)
+    return next({ ...event, env: { ...event.env, KANVAS_BOARD: board } })
+  })
 
   // The board of a workspace Orca knows, on this computer, checked again on every read and write: the editor names
   // the workspace and the launcher text it was opened with, and that workspace must still have that launcher. No
@@ -294,7 +388,7 @@ export default function activate(orca) {
     if (typeof input?.text !== 'string') throw fail('invalid_params', 'Expected the board text')
     const board = await boardOf(input)
     const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, input.text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
-    if (reply.status === 200) await approved.saved(board, input.text, ids, panel.id)
+    if (reply.status === 200) { await approved.saved(board, input.text, ids, panel.id); tick() }
     return reply
   })
   orca.panels.handle('image.read', async (input) => {
@@ -399,17 +493,18 @@ export default function activate(orca) {
     orca.log(`Open Kanvas: ${via}, selector open`)
     return `Kanvas: ${target.label}`
   }
-  const NONE = 'No Kanvas board yet. Open the Kanvas panel in the right sidebar and choose New board to make the first one'
   const runOpen = async () => {
     // The click also retries an approval notice that did not get through, whatever happens to the opening.
     approved.retry()
     try {
       const done = await openBoard()
-      await call('statusBar.update', done ? approved.item() ?? ITEM : { id: 'open', tone: 'accent', tooltip: `Kanvas: ${NONE}` }).catch(() => {})
+      note = done ? null : NONE_NOTE
+      paint()
       return done ?? NONE
     } catch (e) {
       orca.log(`Open Kanvas failed: ${e.code ?? 'error'}: ${e.message}`)
-      await call('statusBar.update', { id: 'open', tone: 'warning', tooltip: `Kanvas could not open: ${e.message}. Click to try again; details in the plugin logs` }).catch(() => {})
+      note = { tone: 'warning', tooltip: `Kanvas could not open: ${e.message}. Click to try again; details in the plugin logs` }
+      paint()
       throw e
     }
   }

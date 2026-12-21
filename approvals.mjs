@@ -9,7 +9,7 @@
 // every card again.
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { promises as fs, unwatchFile, watch, watchFile } from 'node:fs'
+import { promises as fs, realpathSync, unwatchFile, watch, watchFile } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,6 +36,21 @@ const stateDir = (board) => path.join(homeDir(), 'state', createHash('sha256').u
 export const registryOf = (board) => path.join(stateDir(board), 'registry.json')
 export const claimOf = (board, id) => path.join(stateDir(board), 'claimed', id)
 export const RECEIVER = fileURLToPath(import.meta.url)
+/** The path to give agents: a copy of this file in the config folder, which stays put across versions of the plugin
+ *  (Orca installs each version in a folder of its own). */
+export const receiverFile = () => path.join(homeDir(), 'approvals.mjs')
+
+/** Keeps the copy at receiverFile() the same as this file, only once approvals are configured (the config file
+ *  exists): with none, nothing is written. Called when the worker starts (also after an update) and with each look
+ *  at the config. */
+export async function keepReceiver() {
+  if (!(await exists(configFile()))) return false
+  const mine = await fs.readFile(RECEIVER)
+  const theirs = await fs.readFile(receiverFile()).catch(() => null)
+  if (theirs?.equals(mine)) return false
+  await writeAtomic(receiverFile(), mine)
+  return true
+}
 
 const exists = (file) => fs.access(file).then(() => true, () => false)
 export const findTask = (board, id) => board.tasks.find((t) => String(t.id).toUpperCase() === String(id).toUpperCase())
@@ -213,6 +228,7 @@ export function approvals(orca, show) {
   const warn = () => show(configWarning ?? [...engines.values()].map((e) => e.warning).find(Boolean) ?? null)
   const config = async () => {
     const cfg = await readConfig()
+    keepReceiver().catch((e) => orca.log(`could not keep the agent approvals receiver up to date: ${e.message}`))
     configWarning = cfg?.error ? { id: 'open', tone: 'warning', tooltip: `Kanvas: agent approvals are off because the config is not valid (${cfg.error.slice(0, 200)})` } : null
     if (cfg?.error) orca.log(`agent approvals off: ${cfg.error}`)
     warn()
@@ -241,8 +257,9 @@ export function approvals(orca, show) {
     stop: () => { for (const e of engines.values()) e.stop() },
     async status() {
       const cfg = await readConfig()
+      await keepReceiver().catch((e) => orca.log(`could not keep the agent approvals receiver up to date: ${e.message}`))
       const state = !cfg ? 'off' : cfg.error ? 'invalid' : cfg.paused ? 'paused' : cfg.boards.length ? 'on' : 'off'
-      return { state, config: configFile(), error: cfg?.error ?? null, boards: cfg?.boards?.map((b) => b.board) ?? [], receiver: RECEIVER }
+      return { state, config: configFile(), error: cfg?.error ?? null, boards: cfg?.boards?.map((b) => b.board) ?? [], receiver: receiverFile() }
     },
   }
 }
@@ -438,7 +455,10 @@ export async function cli(argv) {
   return { code, out }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === RECEIVER) {
+// Run as a command, by whichever path (the copy in the config folder, the plugin's folder, a home folder behind a
+// link): compared by real path, as Node resolved this module.
+const isMain = () => { try { return realpathSync(process.argv[1]) === realpathSync(RECEIVER) } catch { return false } }
+if (process.argv[1] && isMain()) {
   const { code, out } = await cli(process.argv.slice(2)).catch((e) => ({ code: 1, out: { ok: false, error: e.message } }))
   console.log(JSON.stringify(out, null, 2))
   process.exitCode = code
