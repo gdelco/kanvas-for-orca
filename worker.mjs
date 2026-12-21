@@ -1,0 +1,435 @@
+// Kanvas for Orca, the worker. It stands in for the HTTP API of `kanvas serve` (GET and PUT of the board with
+// ETags, image upload), so the original Kanvas page keeps its own sync, conflict and retry logic. It reads and
+// writes one board per workspace, kanvas.json at the workspace root, plus that board's kanvas-files/ images, with
+// the same lock file and atomic replace as the Kanvas CLI, so the CLI, agents and this editor never lose a write.
+// It also lists the boards of Orca, and makes a new board on request (README: "What it writes").
+import { createHash, randomBytes } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { approvals, approvedBy, writeAtomic } from './approvals.mjs'
+
+export const BOARD = 'kanvas.json'
+export const LAUNCHER = 'kanvas.kanvas'
+const FILES_DIR = 'kanvas-files'
+// Not 404, which the page reads as "board closed in the Kanvas server" and links to the server's board list.
+const NO_BOARD = 'There is no kanvas.json at the root of this workspace. Make one with New board in the Kanvas panel, or run "kanvas init" there, then open Kanvas again'
+// As in the Kanvas CLI.
+const LOCK_TIMEOUT = 10000
+const STALE_LOCK_AGE = 5000
+const MAX_IMAGE = 10 * 1024 * 1024
+const STATES = ['proposed', 'todo', 'doing', 'review', 'done']
+const ID_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/
+const PREFIX_RE = /^[A-Z][A-Z0-9]{0,5}$/
+const FILE_REF_RE = /^kanvas-files\/([0-9a-f]{16})\.(png|jpg|gif|webp)$/
+const TYPES = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' }
+// Answers to the editor must stay under Orca's 1 MiB per message: images travel in base64 chunks of this many bytes.
+export const CHUNK = 512 * 1024
+const ITEM = { id: 'open', tone: 'neutral', tooltip: 'Kanvas: choose a board or make one' }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+export const etagOf = (data) => `"${createHash('sha1').update(data).digest('hex').slice(0, 20)}"`
+const fail = (code, message) => Object.assign(new Error(message), { code })
+
+/** Problems that make the board unusable for the CLI: kanvas.py structural_errors(). */
+export function structuralErrors(board) {
+  const errors = [], seen = new Set(), groupIds = new Set()
+  for (const g of board.groups) {
+    if (!PREFIX_RE.test(g.id)) errors.push(`Group '${g.name}' has an invalid id '${g.id}'`)
+    else if (groupIds.has(g.id)) errors.push(`Duplicate group id ${g.id}`)
+    groupIds.add(g.id)
+  }
+  for (const t of board.tasks) {
+    if (!ID_RE.test(t.id)) errors.push(`Invalid task id '${t.id}' (expected PREFIX-NN, e.g. DV-03)`)
+    else if (seen.has(t.id.toUpperCase())) errors.push(`Duplicate task id ${t.id}`)
+    seen.add(String(t.id).toUpperCase())
+    if (!STATES.includes(t.state)) errors.push(`${t.id}: unknown state '${t.state}' (use one of ${STATES.join(', ')})`)
+  }
+  return errors
+}
+
+/** kanvas.py locked(): a lock file next to the real board, broken when a crashed writer left it. */
+async function locked(board, fn) {
+  const lock = (await fs.realpath(board)) + '.lock'
+  const deadline = Date.now() + LOCK_TIMEOUT
+  for (;;) {
+    try {
+      await (await fs.open(lock, 'wx')).close()
+      break
+    } catch (e) {
+      if (e.code !== 'EEXIST' && e.code !== 'EPERM') throw e
+      try {
+        if (Date.now() - (await fs.stat(lock)).mtimeMs > STALE_LOCK_AGE) { await fs.rm(lock, { force: true }); continue }
+      } catch { /* gone meanwhile */ }
+      if (Date.now() > deadline) throw fail('action_failed', `Board is busy (lock file ${lock}). Delete that file if no other kanvas process is running.`)
+      await sleep(50)
+    }
+  }
+  try { return await fn() } finally { await fs.rm(lock, { force: true }) }
+}
+
+/** GET api/board. */
+export async function readBoard(board, ifNoneMatch) {
+  let data
+  try { data = await fs.readFile(board) } catch { return { status: 503, error: NO_BOARD } }
+  const etag = etagOf(data)
+  if (ifNoneMatch === etag) return { status: 304, etag }
+  return { status: 200, etag, text: data.toString('utf8') }
+}
+
+/** PUT api/board: replaces the board only if it is still the version the page read (If-Match), else 409 with
+ *  the current one, which the page replays its change on. The text is the page's serialize(), kanvas.py's format.
+ *  `approve` are the tasks an explicit Approve of the page names; `approved` says which of them this very write
+ *  moved from Proposed (on disk) to To do. */
+export async function writeBoard(board, ifMatch, text, approve = []) {
+  if (!ifMatch) return { status: 428, error: 'Expected If-Match with the ETag of the board this changes; load the board first' }
+  let parsed
+  try { parsed = JSON.parse(text) } catch (e) { return { status: 400, error: `Not valid JSON: ${e.message}` } }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.tasks) || !Array.isArray(parsed.groups ?? [])) return { status: 400, error: 'Expected a board with its task list' }
+  const errors = structuralErrors({ groups: parsed.groups ?? [], tasks: parsed.tasks })
+  if (errors.length) return { status: 400, error: errors.join('; ') }
+  const data = Buffer.from(text, 'utf8')
+  try {
+    return await locked(board, async () => {
+      const current = await fs.readFile(board)
+      const tag = etagOf(current)
+      if (ifMatch !== tag) return { status: 409, etag: tag, text: current.toString('utf8') }
+      if (!data.equals(current)) await writeAtomic(board, data)
+      return { status: 200, etag: etagOf(data), text, approved: approvedBy(current, parsed, approve) }
+    })
+  } catch (e) {
+    if (e.code === 'ENOENT') return { status: 503, error: NO_BOARD }
+    return { status: 503, error: e.message }
+  }
+}
+
+function imageType(d) {
+  if (d.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png'
+  if (d[0] === 0xff && d[1] === 0xd8 && d[2] === 0xff) return 'jpg'
+  if (['GIF87a', 'GIF89a'].includes(d.subarray(0, 6).toString('latin1'))) return 'gif'
+  if (d.subarray(0, 4).toString('latin1') === 'RIFF' && d.subarray(8, 12).toString('latin1') === 'WEBP') return 'webp'
+  return null
+}
+const imageName = (d) => `${createHash('sha256').update(d).digest('hex').slice(0, 16)}.${imageType(d)}`
+const filesDir = async (board) => path.join(path.dirname(await fs.realpath(board)), FILES_DIR)
+
+/** kanvas.py read_image(): only a regular file whose bytes match its name is read out. */
+export async function readImage(board, ref) {
+  const m = FILE_REF_RE.exec(String(ref))
+  if (!m) return null
+  const file = path.join(await filesDir(board), `${m[1]}.${m[2]}`)
+  try {
+    if (!(await fs.lstat(file)).isFile()) return null
+    const data = await fs.readFile(file)
+    return data.length <= MAX_IMAGE && imageType(data) && imageName(data) === `${m[1]}.${m[2]}` ? { data, type: TYPES[m[2]] } : null
+  } catch { return null }
+}
+
+/** kanvas.py store_image(). */
+export async function storeImage(board, data) {
+  if (!imageType(data)) throw fail('invalid_params', 'Only PNG, JPEG, GIF and WebP images can be attached')
+  if (data.length > MAX_IMAGE) throw fail('invalid_params', `The image is larger than ${MAX_IMAGE / 1024 / 1024} MB`)
+  const name = imageName(data), ref = `${FILES_DIR}/${name}`
+  if (!(await readImage(board, ref))) {
+    const dir = await filesDir(board)
+    await fs.mkdir(dir, { recursive: true })
+    const tmp = path.join(dir, `${name}.${process.pid}-orca.tmp`)
+    await fs.writeFile(tmp, data)
+    await fs.rename(tmp, path.join(dir, name))
+  }
+  return ref
+}
+
+/** The name a person knows a board by: its title, else its folder's name. bridge.js has the same rule. */
+export function humanName(board, folder) {
+  const title = typeof board?.title === 'string' ? board.title.trim() : ''
+  return title || folder
+}
+
+/** Which of the boards found are offered: one per project, so development worktrees of a project (a branch with
+ *  the same committed board) do not show next to it; the project's own folder (its main checkout) wins, else they
+ *  all stay, told apart by their folders. Launchers with the same text could not be told apart when one is opened,
+ *  so those stay out. */
+export function pickBoards(found, { roots }) {
+  const byProject = new Map()
+  for (const b of found) {
+    const key = b.kind === 'worktree' && b.projectId ? b.projectId : b.id
+    byProject.set(key, [...(byProject.get(key) || []), b])
+  }
+  const kept = [...byProject.entries()].flatMap(([project, list]) => {
+    if (list.length < 2) return list
+    const own = list.find((b) => b.path === roots.get(project))
+    return own ? [own] : list
+  })
+  const texts = new Map()
+  for (const b of kept) texts.set(b.launcher, [...(texts.get(b.launcher) || []), b])
+  return kept.filter((b) => texts.get(b.launcher).length === 1)
+    .sort((a, b) => a.label.localeCompare(b.label) || a.detail.localeCompare(b.detail))
+}
+
+/** A board title from the person: one line of at most 80 characters. */
+export function boardTitle(text) {
+  const title = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (!title || title.length > 80 || /[\u0000-\u001f\u007f]/.test(title)) throw fail('invalid_params', 'A board name has 1 to 80 characters, on one line')
+  return title
+}
+
+/** The launcher of a board: what every launcher says, then a line no other launcher has. */
+export const launcherText = (title) => `Kanvas for Orca: open this file in Orca to see the board in kanvas.json next to it.
+It holds no data. Its last line tells this board apart from others: keep it unique.
+${title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 40) || 'kanvas'} ${randomBytes(8).toString('hex')}
+`
+
+/** Makes kanvas.json (in the Kanvas CLI's format for a new board) and its launcher in a folder that has neither;
+ *  with `existing`, only the launcher next to the kanvas.json already there, which is not touched. Files are created
+ *  exclusively ('wx'), which never follows a link nor replaces a file; a half-made board is undone. */
+export async function createBoard(root, title, { existing = false } = {}) {
+  const real = await fs.realpath(root)
+  if (!(await fs.stat(real)).isDirectory()) throw fail('action_failed', 'The destination is not a folder')
+  const files = [[LAUNCHER, launcherText(title)]]
+  if (!existing) files.push([BOARD, JSON.stringify({ kanvas: 1, title, groups: [], tasks: [] }, null, 2) + '\n'])
+  const made = []
+  try {
+    for (const [name, text] of files) {
+      const file = path.join(real, name)
+      const handle = await fs.open(file, 'wx')
+      made.push(file)
+      try { await handle.writeFile(text) } finally { await handle.close() }
+    }
+  } catch (e) {
+    for (const file of made) await fs.rm(file, { force: true })
+    throw e.code === 'EEXIST' ? fail('conflict', `That folder already has ${existing ? 'a kanvas.kanvas' : 'a kanvas.json or a kanvas.kanvas'}; nothing was changed`) : e
+  }
+}
+
+/** A board file the editor can show: JSON with a task list, at most 4 MiB. Read only. */
+async function readable(file) {
+  try {
+    const data = await fs.readFile(file)
+    const board = data.length <= 4 * 1024 * 1024 ? JSON.parse(data.toString('utf8')) : null
+    return board && typeof board === 'object' && Array.isArray(board.tasks) ? board : null
+  } catch { return null }
+}
+
+let stopApprovals = null
+export function deactivate() { stopApprovals?.(); stopApprovals = null }
+
+export default function activate(orca) {
+  const call = (method, params) => orca.host.call(method, params)
+  const localWorkspaces = async () => (await call('workspace.list')).workspaces.filter((w) => (!w.hostId || w.hostId === 'local') && path.isAbsolute(w.path))
+  const projects = async () => (orca.host.has('project.list') ? (await call('project.list').catch(() => null))?.projects ?? [] : [])
+  const approved = approvals(orca, (item) => call('statusBar.update', item ?? ITEM).catch(() => {}))
+  stopApprovals = approved.stop
+
+  // A board an editor or the selector can show: a local workspace with a valid launcher and a kanvas.json the page
+  // can read. Read only; nothing is written while boards are looked for.
+  async function entry(w) {
+    if (!(await launcherOf(w.path))) return null
+    const board = await readable(path.join(w.path, BOARD))
+    if (!board) return null
+    try {
+      const launcher = await fs.readFile(path.join(w.path, LAUNCHER), 'utf8')
+      const real = await fs.realpath(w.path)
+      return { id: w.id, kind: w.kind, projectId: w.projectId ?? null, path: w.path, real, launcher,
+        label: humanName(board, path.basename(real)), detail: `${w.name} · ${tilde(w.path)}` }
+    } catch { return null }
+  }
+  // Every board to choose from: local workspaces of projects not hidden in Orca, then one per project (pickBoards).
+  async function boards() {
+    const [local, list] = await Promise.all([localWorkspaces(), projects()])
+    const hidden = new Set(list.filter((p) => p.hidden).map((p) => p.id))
+    const found = (await Promise.all(local.filter((w) => !hidden.has(w.projectId)).map(entry))).filter(Boolean)
+    return pickBoards(found, { roots: new Map(list.map((p) => [p.id, p.path])) })
+  }
+
+  // The board of a workspace Orca knows, on this computer, checked again on every read and write: the editor names
+  // the workspace and the launcher text it was opened with, and that workspace must still have that launcher. No
+  // path ever comes from the editor or from a document.
+  async function workspaceRoot(input) {
+    const workspaceId = input?.workspace
+    if (typeof workspaceId !== 'string' || !workspaceId) throw fail('invalid_params', 'Expected the workspace of the board')
+    if (typeof input?.launcher !== 'string') throw fail('invalid_params', 'Expected the text of the launcher')
+    const { workspaces } = await call('workspace.list')
+    const ws = workspaces.find((w) => w.id === workspaceId)
+    if (!ws) throw fail('action_failed', 'This workspace is no longer open in Orca')
+    if (ws.hostId && ws.hostId !== 'local') throw fail('action_failed', 'Kanvas for Orca opens boards on this computer only')
+    if (!path.isAbsolute(ws.path)) throw fail('action_failed', 'This workspace has no folder on this computer')
+    const now = await fs.readFile(path.join(ws.path, LAUNCHER), 'utf8').catch(() => null)
+    if (now !== input.launcher) throw fail('conflict', `The ${LAUNCHER} of this tab changed or is gone; close the tab and open the board again`)
+    return ws.path
+  }
+  const boardOf = async (input) => path.join(await workspaceRoot(input), BOARD)
+
+  // The selector shown in the editor that "Open Kanvas" opens: a tab already open hears it as a post, a new one
+  // finds it waiting when it asks for its board.
+  let want = null
+  // The last board chosen, for "Open Kanvas" from a place without a board. ponytail: in memory, so a restart of
+  // Orca forgets it; storage:own would keep it, at the price of one more permission.
+  let last = null
+
+  // Which board an editor shows. Orca never tells an editor its file, so the editor sends the text of the launcher
+  // it opened (its document) and the worker picks the local workspace whose root holds a launcher with exactly that
+  // text. The text is only compared, never used as a path. Launchers with the same text (a committed launcher in
+  // several worktrees) fall back to the focused workspace if it is one of them, and are refused otherwise.
+  orca.panels.handle('board.locate', async (input, { panel }) => {
+    if (typeof input?.launcher !== 'string') throw fail('invalid_params', 'Expected the text of the launcher')
+    const local = await localWorkspaces()
+    const texts = await Promise.all(local.map((w) => fs.readFile(path.join(w.path, LAUNCHER), 'utf8').catch(() => null)))
+    const matches = local.filter((w, i) => texts[i] === input.launcher)
+    const opened = (w) => {
+      orca.log(`editor ${panel.id} opened the board of workspace ${w.id}`)
+      const selector = !!want && want.workspace === w.id && Date.now() - want.at < 15000
+      if (selector) want = null
+      return { workspace: w.id, name: w.name, folder: path.basename(w.path), selector }
+    }
+    if (matches.length === 1) return opened(matches[0])
+    if (!matches.length) throw fail('action_failed', `No workspace open in Orca has this ${LAUNCHER} at its root`)
+    const ctx = await call('workspace.readContext').catch(() => null)
+    const here = matches.find((w) => w.id === ctx?.workspaceId)
+    if (here) return opened(here)
+    throw fail('action_failed', `${matches.length} workspaces have this same ${LAUNCHER}; open it from its own workspace, or give each one its own last line`)
+  })
+  orca.panels.handle('board.read', async (input) => readBoard(await boardOf(input), input?.ifNoneMatch ?? null))
+  orca.panels.handle('board.write', async (input, { panel }) => {
+    if (typeof input?.text !== 'string') throw fail('invalid_params', 'Expected the board text')
+    const board = await boardOf(input)
+    const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, input.text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
+    if (reply.status === 200) await approved.saved(board, input.text, ids, panel.id)
+    return reply
+  })
+  orca.panels.handle('image.read', async (input) => {
+    const img = await readImage(await boardOf(input), input?.ref)
+    if (!img) return null
+    const offset = Math.max(0, Number(input?.offset) || 0)
+    return { type: img.type, size: img.data.length, data: img.data.subarray(offset, offset + CHUNK).toString('base64') }
+  })
+  // An image arrives in chunks under an id the editor picks; the last one stores it.
+  const uploads = new Map()
+  orca.panels.handle('image.write', async (input, { panel }) => {
+    const id = `${panel.id}:${input?.upload}`
+    const parts = uploads.get(id) || []
+    const chunk = Buffer.from(String(input?.data ?? ''), 'base64')
+    parts.push(chunk)
+    if (parts.reduce((n, p) => n + p.length, 0) > MAX_IMAGE) { uploads.delete(id); throw fail('invalid_params', `Images can be ${MAX_IMAGE / 1024 / 1024} MB at most`) }
+    if (!input?.done) { uploads.set(id, parts); return { path: null } }
+    uploads.delete(id)
+    return { path: await storeImage(await boardOf(input), Buffer.concat(parts)) }
+  })
+
+  // The page's "/api/boards" of `kanvas serve`, and the panel's list: the boards to choose from. The editor's own
+  // board is always there, even one not offered (a hidden project's), so the page never takes it for closed.
+  orca.panels.handle('boards.list', async (input) => {
+    const list = await boards()
+    if (typeof input?.workspace === 'string' && !list.some((b) => b.id === input.workspace)) {
+      const w = (await localWorkspaces()).find((x) => x.id === input.workspace)
+      const own = w && (await entry(w))
+      if (own) list.unshift(own)
+    }
+    return { boards: list.map((b) => ({ name: b.id, title: b.label, detail: b.detail })), manage: false }
+  })
+
+  // Shows a board in its own tab (each board keeps its tab, its edits and its sync), found again among the boards
+  // offered right now: an id that is no longer one of them opens nothing.
+  async function show(target, how) {
+    last = target.id
+    want = how === 'selector' ? { workspace: target.id, at: Date.now() } : null
+    // As a click on it in the sidebar, which also leaves a bot's chat; then the launcher's tab, focused, new or not.
+    await call('workspace.open', { workspaceId: target.id })
+    await call('editor.open', { workspaceId: target.id, path: LAUNCHER })
+    if (how === 'selector') orca.panels.post('selector', { workspace: target.id })
+  }
+  orca.panels.handle('board.open', async (input) => {
+    const target = (await boards()).find((b) => b.id === input?.target)
+    if (!target) throw fail('action_failed', 'That board is no longer one of the Kanvas boards in Orca')
+    await show(target, 'board')
+    return { opened: target.id }
+  })
+
+  // Where "New board" may put a board: a folder workspace, or a project's own folder (not a worktree, which goes
+  // away with its branch), on this computer, in a project not hidden, without a launcher yet, and not one of Orca's
+  // own folders (~/.orca). A folder that already has a readable kanvas.json (from `kanvas init`) is offered too:
+  // then only the launcher is added, and the board is opened as it is.
+  async function destinations() {
+    const [local, list] = await Promise.all([localWorkspaces(), projects()])
+    const hidden = new Set(list.filter((p) => p.hidden).map((p) => p.id))
+    const roots = new Map(list.map((p) => [p.path, p.name]))
+    const orcaOwn = path.join(os.homedir(), '.orca')
+    const free = await Promise.all(local.map(async (w) => {
+      if (hidden.has(w.projectId) || (w.kind === 'worktree' && !roots.has(w.path))) return null
+      try { if (!(await fs.stat(w.path)).isDirectory() || holds(orcaOwn, await fs.realpath(w.path))) return null } catch { return null }
+      const has = async (name) => fs.lstat(path.join(w.path, name)).then(() => true, () => false)
+      if (await has(LAUNCHER)) return null
+      let existing = null
+      if (await has(BOARD)) {
+        const board = (await launcherOf(w.path, [BOARD])) && (await readable(path.join(w.path, BOARD)))
+        if (!board) return null
+        existing = humanName(board, path.basename(w.path))
+      }
+      return { workspace: w.id, label: (w.kind === 'worktree' && roots.get(w.path)) || w.name, path: tilde(w.path), root: w.path, existing }
+    }))
+    return free.filter(Boolean).sort((a, b) => a.label.localeCompare(b.label))
+  }
+  orca.panels.handle('board.destinations', async () => (await destinations()).map(({ root, ...d }) => d))
+  orca.panels.handle('board.create', async (input) => {
+    const dest = (await destinations()).find((d) => d.workspace === input?.dest)
+    if (!dest) throw fail('action_failed', 'That folder is no longer free for a board; choose another')
+    const title = dest.existing ?? boardTitle(input?.title)
+    await createBoard(dest.root, title, { existing: !!dest.existing })
+    orca.log(`${dest.existing ? 'added a launcher for the board' : 'made a new board'} in workspace ${dest.workspace}`)
+    const made = (await boards()).find((b) => b.id === dest.workspace)
+    if (made) await show(made, 'board')
+    return { workspace: dest.workspace }
+  })
+
+  // The panel's section on agent approvals: whether they are on, and the command an agent runs.
+  orca.panels.handle('approvals.status', () => approved.status())
+
+  // "Open Kanvas", from the palette or the status bar item: opens a board with its selector open, wherever the
+  // focus is (a bot's chat, another project, no workspace): the focused workspace's board if it is one offered,
+  // else the last one chosen, else the first. With no board yet, it says where to make one. Orca shows neither a
+  // command's result nor its error from the status bar, so the outcome also goes to the item's tooltip.
+  async function openBoard() {
+    const list = await boards()
+    const ctx = await call('workspace.readContext').catch(() => null)
+    const ways = { 'focused workspace': (b) => b.id === ctx?.workspaceId, 'last chosen': (b) => b.id === last, 'first board': () => true }
+    const via = Object.keys(ways).find((why) => list.some(ways[why]))
+    const target = via && list.find(ways[via])
+    if (!target) return null
+    await show(target, 'selector')
+    orca.log(`Open Kanvas: ${via}, selector open`)
+    return `Kanvas: ${target.label}`
+  }
+  const NONE = 'No Kanvas board yet. Open the Kanvas panel in the right sidebar and choose New board to make the first one'
+  const runOpen = async () => {
+    // The click also retries an approval notice that did not get through, whatever happens to the opening.
+    approved.retry()
+    try {
+      const done = await openBoard()
+      await call('statusBar.update', done ? approved.item() ?? ITEM : { id: 'open', tone: 'accent', tooltip: `Kanvas: ${NONE}` }).catch(() => {})
+      return done ?? NONE
+    } catch (e) {
+      orca.log(`Open Kanvas failed: ${e.code ?? 'error'}: ${e.message}`)
+      await call('statusBar.update', { id: 'open', tone: 'warning', tooltip: `Kanvas could not open: ${e.message}. Click to try again; details in the plugin logs` }).catch(() => {})
+      throw e
+    }
+  }
+  orca.commands.register('open', runOpen)
+}
+
+const tilde = (p) => (holds(os.homedir(), p) ? path.join('~', path.relative(os.homedir(), p)) : p)
+
+/** Whether folder holds (or is) the path inside. */
+const holds = (folder, inside) => { const r = path.relative(folder, inside); return !r.startsWith('..') && !path.isAbsolute(r) }
+
+/** A workspace's own board: regular files (by default kanvas.kanvas and kanvas.json) really inside its root (no
+ *  link out of it), so editor.open gets a relative path that stays in the workspace. */
+async function launcherOf(root, names = [LAUNCHER, BOARD]) {
+  try {
+    const real = await fs.realpath(root)
+    for (const name of names) {
+      const file = await fs.realpath(path.join(root, name))
+      if (!holds(real, file) || !(await fs.stat(file)).isFile()) return false
+    }
+    return true
+  } catch { return false }
+}

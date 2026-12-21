@@ -1,0 +1,35 @@
+{
+  "manifestVersion": 2,
+  "id": "kanvas",
+  "name": "Kanvas for Orca",
+  "version": "1.0.0",
+  "description": "The Kanvas task board by XMihura, with its Graph and Board views, as an Orca editor for your project's kanvas.json, kept in sync with the Kanvas CLI and your agents. An independent community integration.",
+  "author": { "name": "gdelco", "url": "https://github.com/gdelco" },
+  "repository": "https://github.com/gdelco/kanvas-for-orca",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "cover": { "path": "images/cover.png", "alt": "Kanvas for Orca: a project's task graph in an Orca editor tab, next to the plugin's name" },
+  "screenshots": [
+    { "path": "images/graph.png", "alt": "The Graph view of a sample project: tasks as cards in four groups, with arrows for their dependencies", "caption": "Graph: tasks and their dependencies" },
+    { "path": "images/board.png", "alt": "The Board view of the same project: columns Proposed, Blocked, To do, Doing, Review and Done", "caption": "Board: drag cards between states" },
+    { "path": "images/selector.png", "alt": "The board menu open in the editor, listing two boards with their folders and a New board item", "caption": "Switch boards, each in its own tab" },
+    { "path": "images/new-board.png", "alt": "The New board dialog with a name, a folder and the files it will create", "caption": "Make a board in any folder Orca knows" }
+  ],
+  "engines": { "orca": ">=1.4.248" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "worker.mjs",
+  "capabilities": [{ "kind": "workspace:read" }, { "kind": "workspace:write" }],
+  "contributes": {
+    "customEditors": [
+      { "id": "board", "title": "Kanvas", "extensions": [".kanvas"], "entry": "editor/kanvas.html", "frame": "isolated" }
+    ],
+    "panels": [
+      { "id": "boards", "title": "Kanvas", "icon": "layers", "entry": "panel.tsx", "ui": "components" }
+    ],
+    "commands": [{ "id": "open", "title": "Open Kanvas" }],
+    "statusBarItems": [
+      { "id": "open", "text": "Kanvas", "icon": "layers", "tooltip": "Kanvas: choose a board or make one", "command": "open" }
+    ]
+  }
+}

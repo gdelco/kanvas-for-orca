@@ -1,0 +1,626 @@
+// `orca plugin test .`: the adapted page end to end, isolated. A headless Chromium loads editor/kanvas.html from
+// this folder under Orca's frame Content-Security-Policy, its `orca.plugin.request` reaches the real worker
+// (mountWorker) on copies of the fictional sample board, and every other request is refused and recorded. Real
+// mouse and keyboard input through the DevTools protocol; "agents" write the board file as the Kanvas CLI does.
+// KANVAS_UI_SHOTS=<dir> also saves the listing screenshots, 1600x1000 (docs/development.md).
+// With KANVAS_PY=<kanvas.py> it also checks that what the page writes is what the Kanvas CLI writes.
+// Skipped when Chromium is missing (CHROME=<path> names another one).
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import * as main from '../worker.mjs'
+import { registryOf } from '../approvals.mjs'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const root = path.dirname(here)
+const SAMPLE = path.join(here, 'fixtures', 'trailhead.json')
+const chrome = [process.env.CHROME, '/usr/bin/chromium-browser', '/usr/bin/chromium', '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'].find((p) => p && existsSync(p))
+const skip = !chrome
+const KANVAS_PY = process.env.KANVAS_PY && existsSync(process.env.KANVAS_PY) ? process.env.KANVAS_PY : null
+// Orca 1.4.279's CSP for plugin panels and editors.
+const CSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self' data: blob:; worker-src 'self' blob:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+const ORIGIN = 'https://kanvas.plugin.invalid/'
+const shots = process.env.KANVAS_UI_SHOTS
+// Agent approvals: a config home of its own, so these tests never read or write the real one.
+process.env.KANVAS_FOR_ORCA_HOME = mkdtempSync(path.join(tmpdir(), 'kanvas-approvals-home-'))
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// An agent's change, written as the Kanvas CLI writes: the whole file replaced at once.
+function agent(dir, change) {
+  const file = path.join(dir, 'kanvas.json'), b = JSON.parse(readFileSync(file, 'utf8'))
+  change(b)
+  writeFileSync(`${file}.agent.tmp`, JSON.stringify(b, null, 2) + '\n')
+  renameSync(`${file}.agent.tmp`, file)
+}
+const note = (id, text) => (b) => b.tasks.find((t) => t.id === id).notes = [...(b.tasks.find((t) => t.id === id).notes || []), { at: new Date().toISOString().slice(0, 19) + 'Z', by: 'claude', text }]
+// As `kanvas propose GROUP "title"`: the next free id of the group.
+const propose = (group, title) => (b) => {
+  const n = Math.max(0, ...b.tasks.filter((t) => t.group === group).map((t) => Number(t.id.split('-')[1]))) + 1
+  b.tasks.push({ id: `${group}-${String(n).padStart(2, '0')}`, title, state: 'proposed', group, at: new Date().toISOString().slice(0, 19) + 'Z', by: 'claude' })
+}
+
+async function browser() {
+  const profile = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-profile-'))
+  const proc = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
+    '--window-size=1600,1000',
+    // Headless Chromium reports a device without hover; Orca's desktop window has a mouse.
+    '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4', '--force-device-scale-factor=1', '--hide-scrollbars', '--force-color-profile=srgb', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+  const ws = await new Promise((resolve, reject) => {
+    let err = ''
+    proc.stderr.on('data', (d) => { err += d; const m = /DevTools listening on (ws:\S+)/.exec(err); if (m) resolve(m[1]) })
+    proc.on('exit', () => reject(new Error(`chromium exited: ${err}`)))
+  })
+  const port = new URL(ws).port
+  const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === 'page')
+  const sock = new WebSocket(page.webSocketDebuggerUrl)
+  await new Promise((r) => sock.addEventListener('open', r))
+  let n = 0
+  const pending = new Map(), listeners = []
+  sock.addEventListener('message', (e) => {
+    const m = JSON.parse(e.data)
+    if (m.id && pending.has(m.id)) { const p = pending.get(m.id); pending.delete(m.id); m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result) }
+    else if (m.method) for (const l of listeners) l(m)
+  })
+  const send = (method, params = {}) => new Promise((resolve, reject) => { const id = ++n; pending.set(id, { resolve, reject }); sock.send(JSON.stringify({ id, method, params })) })
+  const close = async () => {
+    sock.close()
+    const exited = new Promise((r) => proc.once('exit', r))
+    proc.kill()
+    await exited
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5 })
+  }
+  return { send, on: (f) => listeners.push(f), close }
+}
+
+function tools(b) {
+  const evaluate = async (expr) => {
+    const r = await b.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true })
+    if (r.exceptionDetails) throw new Error(`${expr}: ${r.exceptionDetails.exception?.description || r.exceptionDetails.text}`)
+    return r.result.value
+  }
+  const until = async (expr, what, ms = 8000) => {
+    const end = Date.now() + ms
+    for (;;) {
+      const v = await evaluate(expr).catch(() => null)
+      if (v) return v
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what || expr}; page: ${await evaluate(`location.href + ' | ' + document.querySelectorAll('#cards > *').length + ' | ' + document.body.innerText.slice(0, 300)`).catch((e) => e.message)}`)
+      await sleep(100)
+    }
+  }
+  const center = async (sel) => until(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; const r = el.getBoundingClientRect(); return r.width ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null })()`, sel)
+  const mouse = (type, { x, y }, extra = {}) => b.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', buttons: type === 'mouseReleased' ? 0 : 1, clickCount: 1, ...extra })
+  const click = async (sel) => { const p = await center(sel); await mouse('mouseMoved', p, { buttons: 0, button: 'none' }); await mouse('mousePressed', p); await mouse('mouseReleased', p) }
+  const drag = async (from, to, steps = 12) => {
+    await mouse('mouseMoved', from, { buttons: 0, button: 'none' })
+    await mouse('mousePressed', from)
+    for (let i = 1; i <= steps; i++) { await mouse('mouseMoved', { x: from.x + (to.x - from.x) * i / steps, y: from.y + (to.y - from.y) * i / steps }); await sleep(16) }
+    await sleep(150)
+    await mouse('mouseReleased', to)
+  }
+  const key = async (k, code = k, keyCode = k.toUpperCase().charCodeAt(0)) => {
+    await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: keyCode, text: k.length === 1 ? k : undefined })
+    await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: keyCode })
+  }
+  const shot = async (name) => {
+    if (!shots) return
+    mkdirSync(shots, { recursive: true })
+    const { data } = await b.send('Page.captureScreenshot', { format: 'png' })
+    writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, 'base64'))
+  }
+  return { evaluate, until, center, mouse, click, drag, key, shot }
+}
+
+// The page as Orca shows it: plugin files under the frame CSP, `orca` defined before any page script, the worker
+// behind `orca.plugin.request`. `hold` delays the worker's answers to board reads, to time an agent's write.
+// `results` replaces host answers (another workspace list); `launcher` is the document of the editor opened.
+async function openPlugin(b, dir, { results = {}, launcher = null, before = null } = {}) {
+  const host = mockHost({ capabilities: ['workspace:read', 'workspace:write'], results: {
+    'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }], truncated: false },
+    'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'trailhead', terminals: [] },
+    ...results,
+  } })
+  const worker = await mountWorker(main, { host })
+  const state = { refused: [], problems: [], writes: [], hold: null, worker }
+  await b.send('Page.enable')
+  await b.send('Runtime.enable')
+  await b.send('Log.enable')
+  await b.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] })
+  await b.send('Runtime.addBinding', { name: 'orcaRequest' })
+  await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const waiting = new Map(); let n = 0
+    window.__orcaReply = (id, ok, value) => { const p = waiting.get(id); waiting.delete(id); ok ? p.resolve(value) : p.reject(Object.assign(new Error(value.message), { code: value.code })) }
+    const on = []
+    window.__orcaPost = (event, payload) => on.filter((x) => x[0] === event).forEach((x) => x[1](payload))
+    window.orca = { document: { session: async () => ({ value: new URLSearchParams(location.search).get('l') ?? 'sample fixture launcher', readOnly: false, change() {}, onReplace() { return { dispose() {} } } }) },
+      plugin: { request: (name, input) => new Promise((resolve, reject) => { const id = ++n; waiting.set(id, { resolve, reject }); orcaRequest(JSON.stringify({ id, name, input })) }), on: (event, handler) => { on.push([event, handler]); return { dispose() {} } } },
+      shell: { openExternal: async (url) => { (window.__opened ||= []).push(url); return { opened: true } } } }
+  })()` })
+  b.on(async (m) => {
+    if (m.method === 'Fetch.requestPaused') {
+      const url = m.params.request.url
+      const file = url.startsWith(ORIGIN) ? path.join(root, 'editor', new URL(url).pathname.slice(1)) : null
+      if (file && file.startsWith(path.join(root, 'editor') + path.sep) && existsSync(file)) {
+        const type = file.endsWith('.html') ? 'text/html' : 'text/javascript'
+        await b.send('Fetch.fulfillRequest', { requestId: m.params.requestId, responseCode: 200, body: readFileSync(file).toString('base64'),
+          responseHeaders: [{ name: 'Content-Type', value: `${type}; charset=utf-8` }, { name: 'Content-Security-Policy', value: CSP }] })
+      } else {
+        state.refused.push(url)
+        await b.send('Fetch.failRequest', { requestId: m.params.requestId, errorReason: 'BlockedByClient' })
+      }
+    } else if (m.method === 'Runtime.bindingCalled' && m.params.name === 'orcaRequest') {
+      const { id, name, input } = JSON.parse(m.params.payload)
+      if (name === 'board.read' && state.hold) await state.hold
+      let ok = true, value
+      try { value = await worker.request(name, input, { panel: 'board' }) } catch (e) { ok = false; value = { message: e.message, code: e.code } }
+      if (name === 'board.write' && ok) state.writes.push(value.status)
+      await b.send('Runtime.evaluate', { expression: `__orcaReply(${id}, ${ok}, ${JSON.stringify(value ?? null)})` })
+    } else if (m.method === 'Runtime.exceptionThrown') state.problems.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
+    else if (m.method === 'Log.entryAdded' && (m.params.entry.level === 'error' || /Content Security Policy/.test(m.params.entry.text))) state.problems.push(m.params.entry.text)
+    else if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') state.problems.push(m.params.args.map((a) => a.value ?? a.description).join(' '))
+  })
+  await before?.(worker)
+  await b.send('Page.navigate', { url: `${ORIGIN}kanvas.html${launcher ? `?l=${encodeURIComponent(launcher)}` : ''}` })
+  return state
+}
+
+const board = (dir) => JSON.parse(readFileSync(path.join(dir, 'kanvas.json'), 'utf8'))
+const task = (dir, id) => board(dir).tasks.find((t) => t.id === id)
+
+test('Kanvas in the Orca editor frame: Graph, Board, bell, zoom, drag, edit, create, dependencies, agents, conflicts, reopen', { skip, timeout: 180000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const b = await browser()
+  try {
+    const t = tools(b), state = await openPlugin(b, dir)
+    // Opens straight on the canvas, in the Graph view, with every task of the board.
+    await t.until(`document.querySelectorAll('#cards .card').length > 5`, 'cards in the graph')
+    assert.equal(await t.evaluate(`document.getElementById('welcome').hidden`), true)
+    assert.equal(await t.evaluate(`document.getElementById('graph-view').hidden`), false)
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live'`, 'sync Live')
+    // Kanvas's own notifications (the bell): what waits for the human on this board, as in the original.
+    await t.until(`!document.getElementById('inbox').hidden && document.querySelector('#inbox b')?.textContent === '2'`, 'bell with 2 waiting')
+    assert.match(await t.evaluate(`document.getElementById('inbox').dataset.tip`), /1 agent waits for your reply, 1 task to review/)
+    await sleep(600)
+    await t.click('#inbox')
+    await t.until(`document.querySelectorAll('.inbox-pop .ib-row').length === 2`, 'bell lists the question and the review')
+    const rows = await t.evaluate(`[...document.querySelectorAll('.inbox-pop .ib-row .cid')].map((x) => x.textContent)`)
+    assert.deepEqual(rows, ['MP-04', 'AP-02'])
+    await t.click('.inbox-pop .ib-row:last-child')
+    await t.until(`document.querySelector('#panel .p-title')?.value === 'Turn-by-turn trail guidance'`, 'the bell opens the task')
+    await t.key('Escape', 'Escape', 27)
+    await t.until(`document.getElementById('panel').hidden`, 'panel closed')
+
+    // Zoom with the buttons and the wheel, and pan by dragging the empty canvas.
+    const pct = () => t.evaluate(`document.getElementById('zoom-pct').textContent`)
+    const before = await pct()
+    await t.click('#zoom-in')
+    await t.until(`document.getElementById('zoom-pct').textContent !== ${JSON.stringify(before)}`, 'zoom in')
+    const zoomed = await pct()
+    const vp = await t.center('#viewport')
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: vp.x, y: vp.y, deltaX: 0, deltaY: 300, modifiers: 2 })
+    await t.until(`document.getElementById('zoom-pct').textContent !== ${JSON.stringify(zoomed)}`, 'ctrl+wheel zoom')
+    await t.click('#zoom-fit')
+    await sleep(500)
+    const world = () => t.evaluate(`document.getElementById('world').style.transform`)
+    const w0 = await world()
+    const corner = await t.evaluate(`(() => { const r = document.getElementById('viewport').getBoundingClientRect(); return { x: r.right - 30, y: r.bottom - 80 } })()`)
+    await t.drag(corner, { x: corner.x - 120, y: corner.y - 60 })
+    assert.notEqual(await world(), w0, 'panning moves the canvas')
+    await t.click('#zoom-fit')
+    await sleep(500)
+
+    // A dependency drawn from a card's outgoing handle onto another card.
+    const handle = async (id) => {
+      await t.mouse('mouseMoved', await t.center(`#cards .card[data-id="${id}"]`), { buttons: 0, button: 'none' })
+      return t.center(`#cards .card[data-id="${id}"] .handle.out`)
+    }
+    await t.drag(await handle('MP-04'), await t.center('#cards .card[data-id="BT-02"]'))
+    await t.until(`document.querySelector('#toasts').textContent.includes('BT-02 now depends on MP-04')`, 'dependency toast')
+    await t.until(`true`)
+    for (let i = 0; i < 40 && !task(dir, 'BT-02').deps.includes('MP-04'); i++) await sleep(100)
+    assert.deepEqual(task(dir, 'BT-02').deps, ['BT-01', 'MP-04'])
+    // A cycle is refused and nothing is written.
+    const text = readFileSync(path.join(dir, 'kanvas.json'), 'utf8')
+    await t.drag(await handle('LN-03'), await t.center('#cards .card[data-id="AP-02"]'))
+    await t.until(`/cycle/.test(document.querySelector('#toasts').textContent)`, 'cycle refused')
+    await sleep(300)
+    assert.equal(readFileSync(path.join(dir, 'kanvas.json'), 'utf8'), text)
+
+    // Board view: a real pointer drag of a card into another column changes its state on disk.
+    await t.key('b', 'KeyB')
+    await t.until(`!document.getElementById('board-view').hidden && document.querySelectorAll('#kanban .kcard').length > 5`, 'board view')
+    await sleep(400)
+    await t.drag(await t.center('#kanban .kcard[data-id="BT-01"]'), await t.center('#kanban .col[data-state="review"] .col-body'), 20)
+    for (let i = 0; i < 40 && task(dir, 'BT-01').state !== 'review'; i++) await sleep(100)
+    assert.equal(task(dir, 'BT-01').state, 'review')
+
+    // Edit a title in the panel, and create a task with the New task dialog.
+    await t.click('#kanban .kcard[data-id="LN-01"]')
+    await t.until(`document.querySelector('#panel .p-title')`, 'task panel')
+    await t.evaluate(`(() => { const el = document.querySelector('#panel .p-title'); el.focus(); el.select(); })()`)
+    await b.send('Input.insertText', { text: 'Find four hiking clubs for the beta' })
+    await t.key('Enter', 'Enter', 13)
+    for (let i = 0; i < 40 && task(dir, 'LN-01').title !== 'Find four hiking clubs for the beta'; i++) await sleep(100)
+    assert.equal(task(dir, 'LN-01').title, 'Find four hiking clubs for the beta')
+    await t.key('Escape', 'Escape', 27)
+    await t.click('#new-task')
+    await t.until(`document.querySelector('dialog[open] input[name=title]')`, 'new task dialog')
+    await t.evaluate(`document.querySelector('dialog[open] input[name=title]').focus()`)
+    await b.send('Input.insertText', { text: 'Check the offline maps' })
+    await t.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((x) => x.textContent.includes('Create task')).click()`)
+    for (let i = 0; i < 40 && !board(dir).tasks.some((x) => x.title === 'Check the offline maps'); i++) await sleep(100)
+    const created = board(dir).tasks.find((x) => x.title === 'Check the offline maps')
+    assert.ok(created, 'the new task is in kanvas.json')
+
+    // An agent's change through the CLI shows up by itself.
+    agent(dir, note('MP-04', 'closures entered for the pilot regions'))
+    agent(dir, (b) => { b.tasks.find((x) => x.id === 'MP-04').state = 'done' })
+    assert.equal(task(dir, 'MP-04').state, 'done')
+    await t.until(`document.querySelector('#kanban .col[data-state="done"] .kcard[data-id="MP-04"]')`, 'CLI change appears', 5000)
+    // The bell follows the board: MP-04's question is gone, BT-01 (dragged to review) waits for review.
+    await t.until(`document.querySelector('#inbox b')?.textContent === '2' && /2 tasks to review/.test(document.getElementById('inbox').dataset.tip)`, 'bell updated after the CLI change')
+
+    // Conflict: the page edits while an agent has written since its last read. The save meets the agent's
+    // version (409), replays the change on it, and both survive.
+    let release
+    state.hold = new Promise((r) => { release = r })
+    await sleep(1200)
+    agent(dir, propose('LN', 'Printed trail cards'))
+    await t.click('#kanban .kcard[data-id="BT-02"]')
+    await t.until(`document.querySelector('#panel .p-title')`, 'panel for BT-02')
+    await t.evaluate(`(() => { const el = document.querySelector('#panel .p-title'); el.focus(); el.select(); })()`)
+    await b.send('Input.insertText', { text: 'Compare with a printed map' })
+    await t.key('Enter', 'Enter', 13)
+    for (let i = 0; i < 50 && task(dir, 'BT-02').title !== 'Compare with a printed map'; i++) await sleep(100)
+    release()
+    state.hold = null
+    for (let i = 0; i < 50 && task(dir, 'BT-02').title !== 'Compare with a printed map'; i++) await sleep(100)
+    assert.ok(state.writes.includes(409), `a conflict was met: ${state.writes}`)
+    assert.equal(task(dir, 'BT-02').title, 'Compare with a printed map')
+    assert.ok(board(dir).tasks.some((x) => x.title === 'Printed trail cards'), 'the agent proposal survives')
+    await t.until(`document.querySelector('#kanban .kcard') && [...document.querySelectorAll('#kanban .kcard .card-title')].some((x) => x.textContent === 'Printed trail cards')`, 'agent proposal shown')
+
+    // What the page wrote is what kanvas.py writes, and the CLI finds the board sound.
+    const written = readFileSync(path.join(dir, 'kanvas.json'), 'utf8')
+    if (KANVAS_PY) {
+      const redumped = execFileSync('python3', ['-I', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); import kanvas; sys.stdout.write(kanvas.dumps(kanvas.load_board(sys.argv[2])))', path.dirname(KANVAS_PY), path.join(dir, 'kanvas.json')], { encoding: 'utf8' })
+      assert.equal(written, redumped)
+      assert.match(execFileSync('python3', ['-I', KANVAS_PY, 'check'], { cwd: dir, encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }), /^OK/)
+    }
+
+    // Closing and opening again shows what is on disk.
+    await b.send('Page.reload')
+    await t.until(`[...document.querySelectorAll('.card-title')].some((x) => x.textContent === 'Printed trail cards') && [...document.querySelectorAll('.card-title')].some((x) => x.textContent === 'Check the offline maps')`, 'reopened with the new tasks')
+
+    // Links leave through Orca's openExternal; nothing reached the network; no page errors.
+    assert.deepEqual(state.refused, [])
+    assert.deepEqual(state.problems, [])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// Agent approvals in the page (approvals.test.mjs has the rest): the Approve button, its Undo, "Approve all" and a
+// drag, with real input; only the explicit approvals reach the registry, and only a ready one starts the automation
+// that the local config names (here a stand-in `orca` that records its arguments).
+test('Approve in the editor: only explicit approvals are announced, an undone one is not, a waiting one waits', { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-approve-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-'))
+  writeFileSync(path.join(bin, 'orca'), `#!/bin/sh\nprintf '%s\\0' "$@" >> "$(dirname "$0")/calls"\nprintf '\\n' >> "$(dirname "$0")/calls"\necho '{"ok":true,"result":{"run":{"id":"r1","status":"dispatching"},"runId":"r1"}}'\n`)
+  chmodSync(path.join(bin, 'orca'), 0o755)
+  const AUTOMATION = '11111111-2222-4333-8444-555555555555'
+  const config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
+  writeFileSync(config, JSON.stringify({ version: 1, boards: [{ board: path.join(dir, 'kanvas.json'), automation: AUTOMATION }], orcaCli: path.join(bin, 'orca'), delaySeconds: 6 }))
+  const reg = () => existsSync(registryOf(path.join(dir, 'kanvas.json'))) ? JSON.parse(readFileSync(registryOf(path.join(dir, 'kanvas.json')), 'utf8')) : null
+  const calls = () => existsSync(path.join(bin, 'calls')) ? readFileSync(path.join(bin, 'calls'), 'utf8').split('\0\n').filter(Boolean).map((l) => l.split('\0')) : []
+  const b = await browser()
+  try {
+    const t = tools(b), state = await openPlugin(b, dir)
+    agent(dir, propose('LN', 'Printed trail cards'))
+    await t.until(`document.querySelectorAll('#cards .card').length > 5`, 'cards')
+    await t.key('b', 'KeyB')
+    await t.until(`document.querySelector('#kanban .kcard[data-id="LN-04"]')`, 'board view with the agent proposal')
+    await sleep(400)
+    // A drag of a proposal to To do changes its state, as in the original, but is no Approve: nothing recorded.
+    await t.drag(await t.center('#kanban .kcard[data-id="LN-03"]'), await t.center('#kanban .col[data-state="todo"] .col-body'), 20)
+    for (let i = 0; i < 40 && task(dir, 'LN-03').state !== 'todo'; i++) await sleep(100)
+    assert.equal(task(dir, 'LN-03').state, 'todo')
+    // The Approve button of the panel; then its toast's Undo, within the toast's 5 s.
+    await t.click('#kanban .kcard[data-id="AP-03"]')
+    await t.until(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve')`, 'Approve in the panel')
+    await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)
+    await t.until(`document.querySelector('#toasts').textContent.includes('Approved AP-03')`, 'approved toast')
+    for (let i = 0; i < 40 && !reg(); i++) await sleep(100)
+    assert.deepEqual(reg().approvals.map((a) => [a.task, a.status, typeof a.editor]), [['AP-03', 'pending', 'string']])
+    await t.evaluate(`[...document.querySelectorAll('#toasts button')].find((x) => x.textContent === 'Undo').click()`)
+    for (let i = 0; i < 40 && task(dir, 'AP-03').state !== 'proposed'; i++) await sleep(100)
+    assert.equal(task(dir, 'AP-03').state, 'proposed')
+    await t.until(`document.querySelector('#toasts').textContent.includes('Undid')`, 'undo toast')
+    await t.key('Escape', 'Escape', 27)
+    // "Approve all" in the Proposed column: AP-03 again (it waits for AP-02 and MP-04) and LN-04 (ready).
+    await t.until(`[...document.querySelectorAll('#kanban .col[data-state="proposed"] button')].find((x) => x.textContent.includes('Approve all'))`, 'Approve all')
+    await t.evaluate(`[...document.querySelectorAll('#kanban .col[data-state="proposed"] button')].find((x) => x.textContent.includes('Approve all')).click()`)
+    for (let i = 0; i < 150 && calls().length < 1; i++) await sleep(100)
+    await sleep(500)
+    const r = reg()
+    assert.deepEqual(r.approvals.map((a) => [a.task, a.status]), [['AP-03', 'dropped'], ['AP-03', 'waiting'], ['LN-04', 'noticed']])
+    assert.equal(r.approvals[0].reason, 'undone: back in Proposed')
+    assert.deepEqual(r.approvals[1].waitingOn, ['AP-02', 'MP-04'])
+    assert.equal(calls().length, 1)
+    const args = calls()[0]
+    assert.deepEqual(args, ['automations', 'run', '--id', AUTOMATION, '--json'])
+    assert.deepEqual(readdirSync(dir).sort(), ['kanvas.json', 'kanvas.kanvas'], 'nothing written in the project but the board')
+    assert.deepEqual(r.notices.map((n) => [n.tasks, n.status, n.run]), [[['LN-04'], 'sent', 'r1']])
+    assert.deepEqual(state.refused, [])
+    assert.deepEqual(state.problems, [])
+  } finally {
+    await b.close()
+    rmSync(config, { force: true })
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(bin, { recursive: true, force: true })
+  }
+})
+
+// Board selector. Fictional boards in a home of their own (so folders show as ~/projects/...): "Trailhead" and
+// "Wildflower survey" are both the sample board (the same task ids); "website" is a folder without a board; two copies
+// with one launcher and a hidden project's board are never offered. Each board opens in its own tab: here a new
+// document in the same page, as Orca loads a new tab's frame, with the same worker.
+test('board selector: from a chat, again in the open tab, A to B to A, unsaved text, same ids, errors, New board', { skip, timeout: 180000 }, async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'kanvas-sel-home-')), realHome = process.env.HOME
+  process.env.HOME = home
+  const fixture = (name, title, launcher) => {
+    const dir = path.join(home, 'projects', name)
+    mkdirSync(dir, { recursive: true })
+    const sample = JSON.parse(readFileSync(SAMPLE, 'utf8'))
+    sample.title = title
+    writeFileSync(path.join(dir, 'kanvas.json'), JSON.stringify(sample, null, 2) + '\n')
+    if (launcher) writeFileSync(path.join(dir, 'kanvas.kanvas'), launcher)
+    return dir
+  }
+  const A = fixture('trailhead', 'Trailhead', 'trailhead launcher'), B = fixture('wildflowers', 'Wildflower survey', 'wildflowers launcher')
+  const dupX = fixture('copy-1', 'Copy', 'copied launcher'), dupY = fixture('copy-2', 'Copy', 'copied launcher'), qa = fixture('hidden', 'Hidden', 'hidden launcher')
+  const free = path.join(home, 'projects', 'website')
+  mkdirSync(free)
+  const row = (id, dir, more = {}) => ({ id, kind: 'folder', name: id, path: dir, branch: null, hostId: 'local', ...more })
+  const results = {
+    'workspace.list': { workspaces: [row('trail', A, { name: 'trailhead' }), row('wild', B, { name: 'wildflowers' }), row('dupX', dupX), row('dupY', dupY), row('qa', qa, { projectId: 'qa' }), row('web', free, { name: 'website' })], truncated: false },
+    'project.list': { projects: [{ id: 'qa', name: 'hidden', kind: 'folder', hostId: 'local', path: qa, hidden: true }], truncated: false },
+    // A bot's chat: no workspace focused.
+    'workspace.readContext': null,
+    'workspace.open': { opened: true },
+    'editor.open': { opened: true },
+    'statusBar.update': { ok: true },
+  }
+  const fileA = () => readFileSync(path.join(A, 'kanvas.json'), 'utf8')
+  // Agent approvals are on for Trailhead only (with an orca CLI that does not exist).
+  const config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
+  writeFileSync(config, JSON.stringify({ version: 1, boards: [{ board: path.join(A, 'kanvas.json'), automation: '11111111-2222-4333-8444-555555555555' }], orcaCli: '/nonexistent/orca' }))
+  const b = await browser()
+  try {
+    const t = tools(b)
+    // The status bar item, clicked in a chat: it opens the first board in its tab, its selector open.
+    const state = await openPlugin(b, A, { results, launcher: 'trailhead launcher', before: (w) => w.command('open') })
+    const w = state.worker
+    const opened = () => w.host.callsOf('editor.open').map((x) => x.workspaceId)
+    const deliver = async () => { for (const p of w.posts.splice(0)) await t.evaluate(`__orcaPost(${JSON.stringify(p.event)}, ${JSON.stringify(p.payload)})`) }
+    w.posts.splice(0) // posted before this tab existed: the tab finds the selector waiting instead
+    assert.deepEqual(opened(), ['trail'])
+    const menu = `document.querySelector('.ctx-menu')`
+    // The title's own menu, as a person opens it. A press within 400 ms of its menu closing is the press that closed it.
+    const openMenu = async () => { await sleep(450); await t.click('.board-title'); await t.until(menu, 'menu from the title') }
+    const items = `[...document.querySelectorAll('.ctx-menu :is(button, a)')].map((x) => x.querySelector('.lbl').innerText.replace(/\\s+/g, ' ').trim())`
+    await t.until(`${menu} && document.querySelectorAll('.ctx-menu [role=menuitemradio]').length === 2`, 'selector open by itself')
+    assert.equal(await t.evaluate(`document.querySelector('.board-title').innerText.trim()`), 'Trailhead')
+    assert.equal(await t.evaluate(`document.querySelector('.ctx-head').textContent`), 'Open boards')
+    const listed = await t.evaluate(items)
+    assert.match(listed[0], /^Trailhead ?trailhead · ~\/projects\/trailhead$/)
+    assert.match(listed[1], /^Wildflower survey ?wildflowers · ~\/projects\/wildflowers$/)
+    assert.deepEqual(listed.slice(2, 3), ['New board…'])
+    assert.ok(!listed.some((x) => /Copy|Hidden/.test(x)), 'duplicates and the hidden board are not offered')
+    // Keyboard: the current board has the focus; arrows move, Escape closes and gives the focus back to the title.
+    assert.equal(await t.evaluate(`document.activeElement.getAttribute('aria-checked')`), 'true')
+    await sleep(300)
+    await t.key('ArrowDown', 'ArrowDown', 40)
+    assert.match(await t.evaluate(`document.activeElement.innerText`), /^Wildflower survey/)
+    await t.key('Escape', 'Escape', 27)
+    await t.until(`!${menu} && document.activeElement.matches('.board-title')`, 'Escape closes the selector')
+
+    // The item clicked again, the tab already open: Orca focuses it and the worker's post opens the selector, also
+    // when the post arrives a moment before Orca shows the tab.
+    await t.evaluate(`(() => { window.__vis = 'hidden'; Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__vis }) })()`)
+    await w.command('open')
+    assert.deepEqual(opened(), ['trail', 'trail'])
+    await deliver()
+    await sleep(400)
+    assert.equal(await t.evaluate(menu), null, 'not over a hidden tab')
+    await t.evaluate(`window.__vis = 'visible'`)
+    await t.until(`${menu}`, 'selector opened again in the same tab once it shows')
+    await t.key('Escape', 'Escape', 27)
+
+    // Unsaved text in a note of A, then B chosen: B opens in its own tab; A keeps its page, its draft and its file.
+    await t.evaluate(`window.__sameDocument = true`)
+    await t.click('#cards .card[data-id="MP-04"]')
+    await t.until(`document.querySelector('#panel textarea[aria-label="New note"]')`, 'note field')
+    await t.evaluate(`document.querySelector('#panel textarea[aria-label="New note"]').focus()`)
+    await b.send('Input.insertText', { text: 'unsaved draft' })
+    const before = fileA()
+    await openMenu()
+    await t.click('.ctx-menu a:not([aria-checked=true])')
+    for (let i = 0; i < 40 && opened().length < 3; i++) await sleep(50)
+    assert.deepEqual(opened(), ['trail', 'trail', 'wild'])
+    assert.equal(await t.evaluate(`window.__sameDocument === true && document.querySelector('#panel textarea[aria-label="New note"]').value`), 'unsaved draft')
+    assert.equal(fileA(), before)
+    // Quick changes: the menu three times in a row, and the Shift+→ shortcut; each opens Wildflower survey, nothing else moves.
+    await t.evaluate(`document.activeElement.blur()`)
+    for (let i = 0; i < 3; i++) { await openMenu(); await t.click('.ctx-menu a:not([aria-checked=true])') }
+    await t.click('#viewport')
+    await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, modifiers: 8 })
+    await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'ArrowRight', code: 'ArrowRight', windowsVirtualKeyCode: 39, modifiers: 8 })
+    for (let i = 0; i < 40 && opened().length < 7; i++) await sleep(50)
+    assert.deepEqual(opened().slice(3), ['wild', 'wild', 'wild', 'wild'])
+    assert.equal(fileA(), before)
+
+    // B's tab: its own board, the same task ids, its own writes. A is untouched. (Here B replaces A's document, so
+    // A's page asks first, for the unsaved note; in Orca A keeps its own tab and nothing asks.)
+    const asked = []
+    b.on((m) => { if (m.method === 'Page.javascriptDialogOpening') { asked.push(m.params.type); b.send('Page.handleJavaScriptDialog', { accept: true }) } })
+    await b.send('Page.navigate', { url: `${ORIGIN}kanvas.html?l=${encodeURIComponent('wildflowers launcher')}` })
+    assert.deepEqual(asked, ['beforeunload'])
+    await t.until(`document.querySelector('.board-title')?.innerText.trim() === 'Wildflower survey' && document.querySelector('#cards .card[data-id="MP-04"]')`, 'Wildflower survey in its tab')
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live'`, 'Wildflower survey live')
+    assert.equal(await t.evaluate(`document.querySelector('.ctx-menu')`), null, 'a tab opened from the selector opens without it')
+    await t.click('#cards .card[data-id="MP-04"]')
+    await t.until(`document.querySelector('#panel .p-title')`, 'panel in Wildflower survey')
+    await t.evaluate(`(() => { const el = document.querySelector('#panel .p-title'); el.focus(); el.select(); })()`)
+    await b.send('Input.insertText', { text: 'Only in Wildflower survey' })
+    await t.key('Enter', 'Enter', 13)
+    for (let i = 0; i < 40 && task(B, 'MP-04').title !== 'Only in Wildflower survey'; i++) await sleep(100)
+    assert.equal(task(B, 'MP-04').title, 'Only in Wildflower survey')
+    assert.notEqual(task(A, 'MP-04').title, 'Only in Wildflower survey')
+    assert.equal(fileA(), before)
+    // An explicit Approve in Wildflower survey (approvals off there), the same id as a proposal of Trailhead (approvals on):
+    // Wildflower survey changes; Trailhead, its registry and its automation hear nothing.
+    await t.key('Escape', 'Escape', 27)
+    await sleep(300)
+    await t.click('#cards .card[data-id="AP-03"]')
+    await t.until(`document.querySelector('#panel .p-title')?.value === 'Detour around closed trails'`, 'AP-03 in the panel of Wildflower survey')
+    await t.until(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve')`, 'Approve in Wildflower survey')
+    await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)
+    for (let i = 0; i < 40 && task(B, 'AP-03').state !== 'todo'; i++) await sleep(100)
+    assert.equal(task(B, 'AP-03').state, 'todo')
+    await sleep(800)
+    assert.equal(task(A, 'AP-03').state, 'proposed')
+    assert.equal(existsSync(registryOf(path.join(A, 'kanvas.json'))), false)
+    assert.match(w.logs.join('\n'), /approved AP-03: agent approvals are off for this board/)
+    assert.equal(fileA(), before)
+    await t.key('Escape', 'Escape', 27)
+    // B to A again.
+    await openMenu()
+    assert.equal(await t.evaluate(`document.querySelector('.ctx-menu [aria-checked=true] .lbl').firstChild.textContent`), 'Wildflower survey')
+    await t.click('.ctx-menu a:not([aria-checked=true])')
+    for (let i = 0; i < 40 && opened().at(-1) !== 'trail'; i++) await sleep(50)
+    assert.equal(opened().at(-1), 'trail')
+
+    // A board gone meanwhile: nothing opens, the page says why.
+    const n = opened().length
+    await openMenu()
+    rmSync(path.join(A, 'kanvas.kanvas'))
+    await t.click('.ctx-menu a:not([aria-checked=true])')
+    await t.until(`/Could not open Trailhead: That board is no longer one of the Kanvas boards in Orca/.test(document.querySelector('#toasts').textContent)`, 'error toast')
+    assert.equal(opened().length, n)
+    writeFileSync(path.join(A, 'kanvas.kanvas'), 'trailhead launcher')
+
+    // New board: Escape leaves everything as it was; then a name, the one free folder, an explicit confirmation.
+    const dialog = `document.querySelector('dialog[open]')`
+    await openMenu()
+    await t.evaluate(`[...document.querySelectorAll('.ctx-menu button')].find((x) => x.innerText.includes('New board')).click()`)
+    await t.until(`${dialog}?.querySelector('select[name=dest]')`, 'create dialog')
+    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('dialog[open] option')].map((o) => o.textContent)`), ['website · ~/projects/website'])
+    assert.match(await t.evaluate(`${dialog}.innerText`), /Kanvas will create kanvas\.json and kanvas\.kanvas in ~\/projects\/website\. No file is overwritten/)
+    await t.key('Escape', 'Escape', 27)
+    await t.until(`!${dialog}`, 'dialog closed by Escape')
+    assert.deepEqual(readdirSync(free), [])
+    await openMenu()
+    await t.evaluate(`[...document.querySelectorAll('.ctx-menu button')].find((x) => x.innerText.includes('New board')).click()`)
+    await t.until(`document.activeElement?.matches('dialog[open] input[name=title]')`, 'the name field has the focus')
+    await b.send('Input.insertText', { text: 'Website relaunch' })
+    await sleep(200)
+    await t.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((x) => x.textContent === 'Create board').click()`)
+    for (let i = 0; i < 40 && readdirSync(free).length < 2; i++) await sleep(100)
+    assert.deepEqual(readdirSync(free).sort(), ['kanvas.json', 'kanvas.kanvas'])
+    for (let i = 0; i < 40 && opened().at(-1) !== 'web'; i++) await sleep(50)
+    assert.equal(opened().at(-1), 'web')
+    // The new board in its tab: it opens, it is offered, and an edit there reaches its file and the CLI.
+    await b.send('Page.navigate', { url: `${ORIGIN}kanvas.html?l=${encodeURIComponent(readFileSync(path.join(free, 'kanvas.kanvas'), 'utf8'))}` })
+    await t.until(`document.querySelector('.board-title')?.innerText.trim() === 'Website relaunch'`, 'the new board opens')
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live'`, 'new board live')
+    await t.click('#new-task')
+    await t.until(`document.querySelector('dialog[open] input[name=title]')`, 'new task dialog')
+    await t.evaluate(`document.querySelector('dialog[open] input[name=title]').focus()`)
+    await b.send('Input.insertText', { text: 'New home page' })
+    await t.evaluate(`[...document.querySelectorAll('dialog[open] button')].find((x) => x.textContent.includes('Create task')).click()`)
+    for (let i = 0; i < 40 && !board(free).tasks.length; i++) await sleep(100)
+    assert.equal(board(free).tasks[0].title, 'New home page')
+    if (KANVAS_PY) assert.match(execFileSync('python3', ['-I', KANVAS_PY, 'status'], { cwd: free, encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }), /New home page/)
+    await sleep(450)
+    await t.click('.board-title')
+    await t.until(`document.querySelectorAll('.ctx-menu [role=menuitemradio]').length === 3`, 'three boards offered')
+
+    assert.deepEqual(state.refused, [])
+    assert.deepEqual(state.problems, [])
+  } finally {
+    await b.close()
+    rmSync(config, { force: true })
+    process.env.HOME = realHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// The listing screenshots: a clean sample project, nothing but what each view shows. Only with KANVAS_UI_SHOTS.
+test('listing screenshots: Graph, Board, the board menu and New board', { skip: skip || !shots, timeout: 120000 }, async () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'kanvas-shots-home-')), realHome = process.env.HOME
+  process.env.HOME = home
+  const project = (name, title, launcher) => {
+    const dir = path.join(home, 'projects', name)
+    mkdirSync(dir, { recursive: true })
+    if (!title) return dir
+    const sample = JSON.parse(readFileSync(SAMPLE, 'utf8'))
+    sample.title = title
+    writeFileSync(path.join(dir, 'kanvas.json'), JSON.stringify(sample, null, 2) + '\n')
+    writeFileSync(path.join(dir, 'kanvas.kanvas'), launcher)
+    return dir
+  }
+  const trail = project('trailhead', 'Trailhead', 'trailhead launcher'), wild = project('wildflowers', 'Wildflower survey', 'wildflowers launcher'), web = project('website')
+  const row = (id, dir) => ({ id, kind: 'folder', name: path.basename(dir), path: dir, branch: null, hostId: 'local' })
+  const results = { 'workspace.list': { workspaces: [row('trail', trail), row('wild', wild), row('web', web)], truncated: false }, 'workspace.readContext': { workspaceId: 'trail', branch: '', displayName: 'trailhead', terminals: [] } }
+  const b = await browser()
+  try {
+    // The listing's 16:10 size, whatever room the headless window leaves.
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const t = tools(b), state = await openPlugin(b, trail, { results, launcher: 'trailhead launcher' })
+    const shot = async (name) => {
+      mkdirSync(shots, { recursive: true })
+      const { data } = await b.send('Page.captureScreenshot', { format: 'png' })
+      writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, 'base64'))
+    }
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    await t.click('#zoom-fit')
+    await sleep(900)
+    await shot('graph')
+    await t.key('b', 'KeyB')
+    await t.until(`!document.getElementById('board-view').hidden && document.querySelectorAll('#kanban .kcard').length > 5`, 'board view')
+    await sleep(700)
+    await shot('board')
+    await t.key('g', 'KeyG')
+    await t.until(`!document.getElementById('graph-view').hidden`, 'graph again')
+    await sleep(700)
+    await t.click('.board-title')
+    await t.until(`document.querySelectorAll('.ctx-menu [role=menuitemradio]').length === 2`, 'board menu')
+    await sleep(400)
+    await shot('selector')
+    await t.key('Escape', 'Escape', 27)
+    await sleep(450)
+    await t.click('.board-title')
+    await t.until(`document.querySelector('.ctx-menu')`, 'board menu again')
+    await t.evaluate(`[...document.querySelectorAll('.ctx-menu button')].find((x) => x.innerText.includes('New board')).click()`)
+    await t.until(`document.activeElement?.matches('dialog[open] input[name=title]')`, 'New board dialog')
+    await b.send('Input.insertText', { text: 'Website relaunch' })
+    await sleep(400)
+    await shot('new-board')
+    await t.key('Escape', 'Escape', 27)
+    assert.deepEqual(readdirSync(web), [], 'the dialog closed by Escape made nothing')
+    assert.deepEqual(state.refused, [])
+    assert.deepEqual(state.problems, [])
+  } finally {
+    await b.close()
+    process.env.HOME = realHome
+    rmSync(home, { recursive: true, force: true })
+  }
+})

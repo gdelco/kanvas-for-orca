@@ -1,0 +1,87 @@
+# Development
+
+Plain JavaScript and one TSX panel, no dependencies and no build step for Orca. You need Orca 1.4.248 or newer (for
+the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the Node built into Orca.
+
+## Layout
+
+| File | What it is |
+| --- | --- |
+| `orca-plugin.json` | The manifest (v2). |
+| `worker.mjs` | The plugin's worker: finds boards, reads and writes `kanvas.json` with the CLI's lock, images, the board menu, New board, Open Kanvas, the status bar item. |
+| `approvals.mjs` | Optional agent approvals (docs/agents.md), and the agent's receiver CLI. |
+| `panel.tsx` | The **Kanvas** sidebar panel (Orca components). |
+| `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
+| `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board. |
+| `build.mjs` | Rebuilds `editor/kanvas.html` from the pinned upstream page. |
+| `tools/images.mjs` | Draws `images/icon.png` and `images/cover.png`. |
+| `test/` | Tests and the made-up sample board (`test/fixtures/trailhead.json`). |
+
+## Rebuild the Kanvas page
+
+`editor/kanvas.html` comes from Kanvas `v0.5.0`, commit `3038ee1e690ab0fe4ead32042856ce5efbfc29ff`, file
+`kanvas.html`, SHA-256 `e9f8f5b8a6b137618aea5fd826c38bd1967b0e184ea027dc7e1eaf1d70efdcd1`.
+
+```bash
+node build.mjs                       # downloads that file from raw.githubusercontent.com, checks the SHA-256, writes the page
+node build.mjs --source kanvas.html  # the same from a copy you downloaded yourself
+node build.mjs --check               # offline: undoes the changes and checks the result is the pinned original
+```
+
+Each change in `PATCHES` must match exactly once, so a different source fails instead of drifting. The plugin itself
+never reaches the network; only `node build.mjs` without `--source` does.
+
+## Checks
+
+From a clean copy of the repository (no `node_modules`, nothing installed):
+
+```bash
+orca plugin validate .          # the manifest, images and files, as Orca loads them
+orca plugin inspect .           # contributions, access and content hash
+orca plugin check .             # renders the panel once and checks the custom editor's files
+orca plugin types .             # writes .orca/types (ignored by git)
+npm i --no-save --no-package-lock typescript@5 @types/node@22   # only for this check; node_modules/ is ignored
+npx tsc -p . --noEmit --typeRoots ./.orca/types,./node_modules/@types \
+  --types orca,orca-host,orca-frame,orca-worker,orca-services,orca-testing,node
+orca plugin test .              # every test/*.test.mjs
+```
+
+`orca plugin test .` runs:
+
+- `test/worker.test.mjs`: the worker against copies of the sample board in temporary folders: reading and writing
+  with ETags and conflicts, the lock, refusals, attachments, finding boards, the board menu, two boards with the same
+  ids, New board from nothing, and the offline `build.mjs --check`.
+- `test/approvals.test.mjs`: agent approvals off by default, on with a config, undo, waiting dependencies,
+  claim once, revalidation, the exact `orca automations run` arguments (with a fake `orca` program), and the
+  fallback that polls the configured board when its folder cannot be watched (`fs.watch` replaced, nothing exhausted).
+- `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
+- `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the
+  worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
+  approvals, the board menu, switching boards, New board. Skipped without Chromium.
+
+Environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `CHROME=/path/to/chromium` | The browser for `ui.test.mjs`, when it is not in a usual place. |
+| `KANVAS_PY=/path/to/kanvas.py` | Also checks lock and format compatibility with the Kanvas CLI (`kanvas.py` from Kanvas v0.5.0, for example `.agents/skills/kanvas/kanvas.py` after `kanvas init`). Without it that test is skipped. |
+| `KANVAS_UI_SHOTS=/some/dir` | Also saves the listing screenshots (1600×1000) there. |
+
+The tests never read or write your own boards or `~/.kanvas-for-orca`: they use temporary folders and set
+`KANVAS_FOR_ORCA_HOME` to a temporary one.
+
+## Listing images
+
+```bash
+KANVAS_UI_SHOTS=/tmp/shots orca plugin test .
+cp /tmp/shots/{graph,board,selector,new-board}.png images/
+node tools/images.mjs           # icon.png and cover.png (the cover uses images/graph.png)
+orca plugin validate .
+```
+
+## Release
+
+The catalog lists a public GitHub repository with the `orca-plugin` topic and a `vX.Y.Z` tag that matches the
+manifest's `version`. After committing, `orca plugin release-entry .` prints the catalog entry for `HEAD`.
+
+The manifest has no `publisher`: Orca takes it from the repository owner, so this plugin installs as `gdelco.kanvas`.

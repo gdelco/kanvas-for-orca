@@ -1,0 +1,202 @@
+{
+  "kanvas": 1,
+  "title": "Trailhead",
+  "groups": [
+    {
+      "id": "MP",
+      "name": "Map data"
+    },
+    {
+      "id": "AP",
+      "name": "App"
+    },
+    {
+      "id": "BT",
+      "name": "Beta tests"
+    },
+    {
+      "id": "LN",
+      "name": "Launch"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "MP-01",
+      "title": "Import the open trail data",
+      "state": "done",
+      "group": "MP",
+      "at": "2026-10-19T09:00:00Z",
+      "by": "human",
+      "desc": "Trails, huts and water sources for the three pilot regions, from open map data.",
+      "notes": [
+        {
+          "at": "2026-10-20T15:10:00Z",
+          "by": "claude",
+          "text": "12,480 km of trails imported; 41 broken segments joined where two trails meet within 5 m."
+        }
+      ]
+    },
+    {
+      "id": "MP-02",
+      "title": "Elevation profile for every trail",
+      "state": "done",
+      "group": "MP",
+      "deps": ["MP-01"],
+      "at": "2026-10-19T09:01:00Z",
+      "by": "human",
+      "notes": [
+        {
+          "at": "2026-10-21T11:30:00Z",
+          "by": "codex",
+          "text": "A height sample every 25 m; a 10 km profile draws in under 5 ms."
+        }
+      ]
+    },
+    {
+      "id": "MP-03",
+      "title": "Offline map tiles per region",
+      "state": "done",
+      "group": "MP",
+      "deps": ["MP-01"],
+      "at": "2026-10-19T09:02:00Z",
+      "by": "claude",
+      "desc": "So the app works with no signal: one download per region, under 150 MB."
+    },
+    {
+      "id": "MP-04",
+      "title": "Mark seasonal trail closures",
+      "state": "doing",
+      "group": "MP",
+      "deps": ["MP-01"],
+      "at": "2026-10-25T09:00:00Z",
+      "by": "human",
+      "notes": [
+        {
+          "at": "2026-10-26T11:05:00Z",
+          "by": "claude",
+          "text": "Question: The park service publishes closures as one PDF per season. Should I enter this winter's closures by hand for the pilot regions, or wait for their data feed in spring? Entering them takes about a day and has to be repeated every season."
+        }
+      ]
+    },
+    {
+      "id": "AP-01",
+      "title": "Search trails by distance and climb",
+      "state": "done",
+      "group": "AP",
+      "deps": ["MP-02"],
+      "at": "2026-10-19T09:03:00Z",
+      "by": "human",
+      "notes": [
+        {
+          "at": "2026-10-22T10:00:00Z",
+          "by": "claude",
+          "text": "Filters for length, total climb, and loop or out-and-back."
+        }
+      ]
+    },
+    {
+      "id": "AP-02",
+      "title": "Turn-by-turn trail guidance",
+      "state": "review",
+      "group": "AP",
+      "deps": ["AP-01", "MP-03"],
+      "at": "2026-10-19T09:04:00Z",
+      "by": "human",
+      "desc": "Guidance from GPS alone, with the phone in a pocket.\n\n- [x] A cue before every junction\n- [x] Works in airplane mode",
+      "notes": [
+        {
+          "at": "2026-10-23T09:00:00Z",
+          "by": "codex",
+          "text": "Plan: a vibration at each junction, and a spoken prompt only when the hiker leaves the trail."
+        },
+        {
+          "at": "2026-10-25T08:20:00Z",
+          "by": "codex",
+          "text": "Guidance works offline on all 30 recorded hikes: every junction announced, 2 false off-trail alerts.\n\n**Check:** `make replay-hikes` replays the recorded hikes; both false alerts happen under dense tree cover.\n\n**Decide:** send it to the beta clubs now, or smooth the GPS under trees first (about a day)?"
+        }
+      ]
+    },
+    {
+      "id": "AP-03",
+      "title": "Detour around closed trails",
+      "state": "proposed",
+      "group": "AP",
+      "deps": ["AP-02", "MP-04"],
+      "at": "2026-10-25T08:25:00Z",
+      "by": "codex",
+      "desc": "When guidance reaches a closed segment, offer the shortest open detour; about a day."
+    },
+    {
+      "id": "AP-04",
+      "title": "Battery saver for long hikes",
+      "state": "todo",
+      "group": "AP",
+      "deps": ["AP-02"],
+      "at": "2026-10-19T09:05:00Z",
+      "by": "human",
+      "desc": "Read the GPS less often on straight stretches, so a phone lasts a full day out."
+    },
+    {
+      "id": "BT-01",
+      "title": "30 recorded test hikes",
+      "state": "doing",
+      "group": "BT",
+      "deps": ["MP-02"],
+      "at": "2026-10-22T09:00:00Z",
+      "by": "claude",
+      "desc": "Fixed GPS tracks from real walks, so every build is checked on exactly the same hikes."
+    },
+    {
+      "id": "BT-02",
+      "title": "Compare guidance with a paper map",
+      "state": "todo",
+      "group": "BT",
+      "deps": ["BT-01"],
+      "yolo": true,
+      "at": "2026-10-22T09:01:00Z",
+      "by": "claude",
+      "desc": "`make bench` replays the test hikes with the app and with a route planned on paper: missed junctions and detours side by side.",
+      "notes": [
+        {
+          "at": "2026-10-26T19:00:00Z",
+          "by": "human",
+          "text": "YOLO on: it only replays recorded hikes, so go ahead without asking. Send me the table."
+        }
+      ]
+    },
+    {
+      "id": "LN-01",
+      "title": "Find three hiking clubs for the beta",
+      "state": "doing",
+      "group": "LN",
+      "at": "2026-10-26T11:30:00Z",
+      "by": "human",
+      "notes": [
+        {
+          "at": "2026-10-26T18:40:00Z",
+          "by": "human",
+          "text": "Two clubs said yes; the third one meets on Thursday."
+        }
+      ]
+    },
+    {
+      "id": "LN-02",
+      "title": "First public beta",
+      "state": "todo",
+      "group": "LN",
+      "deps": ["AP-04", "LN-01"],
+      "at": "2026-10-19T09:06:00Z",
+      "by": "human",
+      "desc": "- [ ] Store listing and privacy notes\n- [ ] Feedback form in the app\n- [ ] Release to the three clubs"
+    },
+    {
+      "id": "LN-03",
+      "title": "Winter routes in the mountains",
+      "state": "proposed",
+      "group": "LN",
+      "deps": ["LN-02"],
+      "at": "2026-10-26T12:01:00Z",
+      "by": "codex"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "boards": [
+    {
+      "board": "/home/me/projects/my-project/kanvas.json",
+      "automation": "00000000-0000-4000-8000-000000000000",
+      "label": "My project"
+    }
+  ],
+  "delaySeconds": 8,
+  "paused": false
+}
