@@ -385,12 +385,12 @@ test('board selector: from a chat, again in the open tab, A to B to A, unsaved t
     return dir
   }
   const A = fixture('trailhead', 'Trailhead', 'trailhead launcher'), B = fixture('wildflowers', 'Wildflower survey', 'wildflowers launcher')
-  const dupX = fixture('copy-1', 'Copy', 'copied launcher'), dupY = fixture('copy-2', 'Copy', 'copied launcher'), qa = fixture('hidden', 'Hidden', 'hidden launcher')
+  const qa = fixture('hidden', 'Hidden', 'hidden launcher')
   const free = path.join(home, 'projects', 'website')
   mkdirSync(free)
   const row = (id, dir, more = {}) => ({ id, kind: 'folder', name: id, path: dir, branch: null, hostId: 'local', ...more })
   const results = {
-    'workspace.list': { workspaces: [row('trail', A, { name: 'trailhead' }), row('wild', B, { name: 'wildflowers' }), row('dupX', dupX), row('dupY', dupY), row('qa', qa, { projectId: 'qa' }), row('web', free, { name: 'website' })], truncated: false },
+    'workspace.list': { workspaces: [row('trail', A, { name: 'trailhead' }), row('wild', B, { name: 'wildflowers' }), row('qa', qa, { projectId: 'qa' }), row('web', free, { name: 'website' })], truncated: false },
     'project.list': { projects: [{ id: 'qa', name: 'hidden', kind: 'folder', hostId: 'local', path: qa, hidden: true }], truncated: false },
     // A bot's chat: no workspace focused.
     'workspace.readContext': null,
@@ -423,7 +423,7 @@ test('board selector: from a chat, again in the open tab, A to B to A, unsaved t
     assert.match(listed[0], /^Trailhead ?trailhead · ~\/projects\/trailhead$/)
     assert.match(listed[1], /^Wildflower survey ?wildflowers · ~\/projects\/wildflowers$/)
     assert.deepEqual(listed.slice(2, 3), ['New board…'])
-    assert.ok(!listed.some((x) => /Copy|Hidden/.test(x)), 'duplicates and the hidden board are not offered')
+    assert.ok(!listed.some((x) => /Hidden/.test(x)), 'the hidden board is not offered')
     // Keyboard: the current board has the focus; arrows move, Escape closes and gives the focus back to the title.
     assert.equal(await t.evaluate(`document.activeElement.getAttribute('aria-checked')`), 'true')
     await sleep(300)
@@ -560,6 +560,40 @@ test('board selector: from a chat, again in the open tab, A to B to A, unsaved t
     rmSync(config, { force: true })
     process.env.HOME = realHome
     rmSync(home, { recursive: true, force: true })
+  }
+})
+
+// A tab of one board copied in two worktrees, reloaded while another workspace has the focus: it cannot tell which
+// copy is its own, so it waits until it is shown (Orca shows it with its workspace focused) and opens that copy.
+test('a hidden tab of a board copied in two worktrees waits to be shown, then opens its own copy', { skip, timeout: 60000 }, async () => {
+  const copy = (title) => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-copy-'))
+    writeFileSync(path.join(dir, 'kanvas.json'), JSON.stringify({ ...JSON.parse(readFileSync(SAMPLE, 'utf8')), title }, null, 2) + '\n')
+    writeFileSync(path.join(dir, 'kanvas.kanvas'), 'copied launcher')
+    return dir
+  }
+  const X = copy('Copy A'), Y = copy('Copy B')
+  let focus = 'elsewhere'
+  const row = (id, dir) => ({ id, kind: 'worktree', projectId: 'p', name: id, path: dir, branch: id, hostId: 'local' })
+  const results = {
+    'workspace.list': { workspaces: [row('x', X), row('y', Y)], truncated: false },
+    'workspace.readContext': () => ({ workspaceId: focus, branch: '', displayName: focus, terminals: [] }),
+  }
+  const b = await browser()
+  try {
+    const t = tools(b)
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__vis = 'hidden'; Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__vis })` })
+    const state = await openPlugin(b, X, { results, launcher: 'copied launcher' })
+    // Longer than the retries a shown tab makes before it gives up.
+    await sleep(6500)
+    assert.equal(await t.evaluate(`document.querySelectorAll('#cards .card').length`), 0)
+    focus = 'y'
+    await t.evaluate(`window.__vis = 'visible'; document.dispatchEvent(new Event('visibilitychange'))`)
+    await t.until(`document.querySelector('.board-title')?.innerText.trim() === 'Copy B'`, 'its own copy once shown')
+    assert.deepEqual(state.problems, [])
+  } finally {
+    await b.close()
+    for (const d of [X, Y]) rmSync(d, { recursive: true, force: true })
   }
 })
 

@@ -48,11 +48,14 @@ or the board). The CLI takes `KANVAS_BOARD` before the nearest `kanvas.json`, so
 
 It is added only when the agent starts in a worktree on this computer (not the main checkout, not a folder, not a
 remote host), the project's main checkout has the board's `kanvas.json` and `kanvas.kanvas`, and `KANVAS_BOARD` is not
-already set for that launch. The launch itself is never refused or changed otherwise.
+already set for that launch. The launch itself is never refused or changed otherwise. If the main checkout has no
+board, nothing is added: an agent in a worktree uses that worktree's copy, which the board menu offers as a board of its
+own.
 
-Limits: this goes through Orca's agent launch, so it covers agents Orca starts (a new agent tab, a new workspace with
-an agent, `orca` CLI launches, automations and orchestration), also in worktrees made before you installed the plugin.
-It does not reach an agent you start by hand in a terminal, a session Orca restores after a restart, or one started
+Limits: this goes through Orca's agent launch hook, so it covers agents Orca starts in a terminal (a new agent tab, a
+new workspace with an agent, `orca` CLI launches, automations and orchestration), also in worktrees made before you
+installed the plugin. It does not reach an agent in Orca's chat view (the hook covers agent terminals only), an agent
+you start by hand in a terminal, a session Orca restores after a restart, or one started
 before you updated to Kanvas for Orca 1.1.0. For those, set it in the terminal before starting the agent; from any
 worktree, in bash or zsh, this points at the main checkout's board:
 

@@ -107,10 +107,13 @@ terminals and runs no commands, except one, only when you configure agent approv
 
 ## Limits
 
-- One board per project folder: the `kanvas.json` at its root (the main checkout of a repository; worktrees of the
-  same repository share it).
-- `KANVAS_BOARD` reaches only agents that Orca starts (a new tab, a new workspace, the CLI, automations,
-  orchestration). An agent you start by hand in a terminal, a session Orca restores, and one started before updating
+- One board per project: the `kanvas.json` at the root of its main checkout, which the repository's worktrees share.
+  When the main checkout has none and several worktrees have copies of one board (the same `kanvas.kanvas`, for
+  example a committed board), each copy is offered on its own, named by its worktree and folder, and opens and saves
+  only that copy. The status bar counts such copies once, from the copy changed last.
+- `KANVAS_BOARD` reaches only agents that Orca starts in a terminal (a new tab, a new workspace, the CLI, automations,
+  orchestration). Agents in Orca's chat view do not get it: Orca's launch hook covers agent terminals only. An agent
+  you start by hand in a terminal, a session Orca restores, and one started before updating
   still use the nearest `kanvas.json` (or find none): there, run this in the worktree before starting the agent (bash
   or zsh):
 

@@ -50,8 +50,9 @@ orca plugin test .              # every test/*.test.mjs
 
 - `test/worker.test.mjs`: the worker against copies of the sample board in temporary folders: reading and writing
   with ETags and conflicts, the lock, refusals, attachments, finding boards, the board menu, two boards with the same
-  ids, New board from nothing, and the offline `build.mjs --check`; the `agent.launch.before` hook (`KANVAS_BOARD`
-  for agents in worktrees, and with `KANVAS_PY` the whole case in a temporary git repository and worktree); the status
+  ids, copies of one board in several worktrees, New board from nothing, and the offline `build.mjs --check`; the
+  `agent.launch.before` hook (`KANVAS_BOARD` for agents in worktrees, with the workspace ids Orca really gives the hook
+  and `workspace.list`, and with `KANVAS_PY` the whole case in a temporary git repository and worktree); the status
   bar count, its warnings, and that it counts as the page's `waitingIn` does.
 - `test/approvals.test.mjs`: agent approvals off by default, on with a config, undo, waiting dependencies,
   claim once, revalidation, the exact `orca automations run` arguments (with a fake `orca` program), and the
@@ -60,7 +61,8 @@ orca plugin test .              # every test/*.test.mjs
 - `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
 - `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the
   worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
-  approvals, the board menu, switching boards, New board. Skipped without Chromium.
+  approvals, the board menu, switching boards, New board, and a hidden tab of a copied board that waits to be shown.
+  Skipped without Chromium.
 
 Environment variables:
 

@@ -174,8 +174,8 @@ export function humanName(board, folder) {
 
 /** Which of the boards found are offered: one per project, so development worktrees of a project (a branch with
  *  the same committed board) do not show next to it; the project's own folder (its main checkout) wins, else they
- *  all stay, told apart by their folders. Launchers with the same text could not be told apart when one is opened,
- *  so those stay out. */
+ *  all stay, told apart by their names and folders, also copies with the same launcher text (board.locate tells
+ *  their tabs apart). */
 export function pickBoards(found, { roots }) {
   const byProject = new Map()
   for (const b of found) {
@@ -187,10 +187,7 @@ export function pickBoards(found, { roots }) {
     const own = list.find((b) => b.path === roots.get(project))
     return own ? [own] : list
   })
-  const texts = new Map()
-  for (const b of kept) texts.set(b.launcher, [...(texts.get(b.launcher) || []), b])
-  return kept.filter((b) => texts.get(b.launcher).length === 1)
-    .sort((a, b) => a.label.localeCompare(b.label) || a.detail.localeCompare(b.detail))
+  return kept.sort((a, b) => a.label.localeCompare(b.label) || a.detail.localeCompare(b.detail))
 }
 
 /** A board title from the person: one line of at most 80 characters. */
@@ -297,7 +294,12 @@ export default function activate(orca) {
         c = { key, ...(board ? waiting(board) : { asks: 0, reviews: 0 }) }
         seen.set(file, c)
       }
-      counts.push({ label: b.label, asks: c.asks, reviews: c.reviews })
+      // Copies of one board (the same launcher text, as in several worktrees of a branch) count once: the copy
+      // changed last.
+      const other = counts.findIndex((x) => x.launcher === b.launcher)
+      if (other >= 0 && counts[other].at >= st.mtimeMs) continue
+      if (other >= 0) counts.splice(other, 1)
+      counts.push({ launcher: b.launcher, at: st.mtimeMs, label: b.label, asks: c.asks, reviews: c.reviews })
     }
     count = countItem(counts)
     if (note === NONE_NOTE && list.length) note = null // a board was made since
@@ -317,9 +319,11 @@ export default function activate(orca) {
   // kanvas.json: the Kanvas CLI takes KANVAS_BOARD before the nearest kanvas.json. The board is the one at the
   // project's own folder as Orca lists it, never a path read from a repository or a board. The hook never refuses a
   // launch and never holds it long: with any doubt, an error or after 1.5 s, the launch goes on unchanged.
+  // The hook names a workspace by Orca's own id, `<project id>::<path>`, while workspace.list gives most worktrees an
+  // `identity:` id instead: both are accepted. Orca builds both from the same project id and git worktree path.
   async function projectBoard(workspaceId) {
     const [{ workspaces }, list] = await Promise.all([call('workspace.list'), projects()])
-    const w = workspaces.find((x) => x.id === workspaceId)
+    const w = workspaces.find((x) => x.id === workspaceId || `${x.projectId}::${x.path}` === workspaceId)
     const p = w && list.find((x) => x.id === w.projectId)
     if (!p || (w.hostId && w.hostId !== 'local') || (p.hostId && p.hostId !== 'local') || !path.isAbsolute(w.path) || !path.isAbsolute(p.path)) return null
     if ((await fs.realpath(w.path)) === (await fs.realpath(p.path))) return null
@@ -357,6 +361,9 @@ export default function activate(orca) {
   // The selector shown in the editor that "Open Kanvas" opens: a tab already open hears it as a post, a new one
   // finds it waiting when it asks for its board.
   let want = null
+  // The board show() just asked Orca to open, so its new tab finds it among copies with the same launcher text,
+  // wherever the focus is.
+  let opening = null
   // The last board chosen, for "Open Kanvas" from a place without a board. ponytail: in memory, so a restart of
   // Orca forgets it; storage:own would keep it, at the price of one more permission.
   let last = null
@@ -364,7 +371,8 @@ export default function activate(orca) {
   // Which board an editor shows. Orca never tells an editor its file, so the editor sends the text of the launcher
   // it opened (its document) and the worker picks the local workspace whose root holds a launcher with exactly that
   // text. The text is only compared, never used as a path. Launchers with the same text (a committed launcher in
-  // several worktrees) fall back to the focused workspace if it is one of them, and are refused otherwise.
+  // several worktrees) go to the one just chosen in the selector or the panel, else to the focused workspace if it is
+  // one of them; otherwise they are refused, never guessed.
   orca.panels.handle('board.locate', async (input, { panel }) => {
     if (typeof input?.launcher !== 'string') throw fail('invalid_params', 'Expected the text of the launcher')
     const local = await localWorkspaces()
@@ -378,10 +386,12 @@ export default function activate(orca) {
     }
     if (matches.length === 1) return opened(matches[0])
     if (!matches.length) throw fail('action_failed', `No workspace open in Orca has this ${LAUNCHER} at its root`)
+    const chosen = opening && Date.now() - opening.at < 15000 && matches.find((w) => w.id === opening.workspace)
+    if (chosen) { opening = null; return opened(chosen) }
     const ctx = await call('workspace.readContext').catch(() => null)
     const here = matches.find((w) => w.id === ctx?.workspaceId)
     if (here) return opened(here)
-    throw fail('action_failed', `${matches.length} workspaces have this same ${LAUNCHER}; open it from its own workspace, or give each one its own last line`)
+    throw fail('action_failed', `${matches.length} workspaces have this same ${LAUNCHER} (copies of one board: ${matches.map((w) => w.name).join(', ')}). Choose the one you want in the board menu or the Kanvas panel, or open this tab from its own workspace`)
   })
   orca.panels.handle('board.read', async (input) => readBoard(await boardOf(input), input?.ifNoneMatch ?? null))
   orca.panels.handle('board.write', async (input, { panel }) => {
@@ -427,6 +437,7 @@ export default function activate(orca) {
   async function show(target, how) {
     last = target.id
     want = how === 'selector' ? { workspace: target.id, at: Date.now() } : null
+    opening = { workspace: target.id, at: Date.now() }
     // As a click on it in the sidebar, which also leaves a bot's chat; then the launcher's tab, focused, new or not.
     await call('workspace.open', { workspaceId: target.id })
     await call('editor.open', { workspaceId: target.id, path: LAUNCHER })

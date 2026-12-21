@@ -14,7 +14,13 @@
   const ask = (name, input, signal) => orca.plugin.request(name, Object.assign({ workspace, launcher }, input), { timeoutMs: 20000, signal })
   // The board is the one next to the launcher this editor opened (its document, read through Orca's document
   // session and never changed), fixed for as long as the editor stays open. At a cold start the worker or the
-  // workspace list may not be ready yet, so the first answer is waited for a little.
+  // workspace list may not be ready yet, so the first answer is waited for a little. A tab that is not shown (another
+  // workspace's, reloaded) asks again once it shows: the focus is then on its workspace, which tells copies of one
+  // board apart.
+  const shown = () => new Promise((r) => {
+    if (document.visibilityState !== 'hidden') return r(undefined)
+    document.addEventListener('visibilitychange', function on() { if (document.visibilityState !== 'hidden') { document.removeEventListener('visibilitychange', on); r(undefined) } })
+  })
   const located = (async () => {
     const doc = await orca.document.session()
     for (let i = 0; ; i++) {
@@ -28,6 +34,7 @@
       } catch (e) {
         if (i >= 10) throw e
         await new Promise((r) => setTimeout(r, 500))
+        await shown()
       }
     }
   })()
