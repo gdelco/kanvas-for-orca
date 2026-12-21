@@ -14,7 +14,7 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
 | `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board. |
 | `build.mjs` | Rebuilds `editor/kanvas.html` from the pinned upstream page. |
-| `tools/images.mjs` | Draws `images/icon.png` and `images/cover.png`. |
+| `tools/images.mjs` | Draws `images/icon.png` and `images/cover.png` (from `tools/cover-graph.png`). |
 | `test/` | Tests and the made-up sample board (`test/fixtures/trailhead.json`). |
 
 ## Rebuild the Kanvas page
@@ -65,7 +65,7 @@ Environment variables:
 | --- | --- |
 | `CHROME=/path/to/chromium` | The browser for `ui.test.mjs`, when it is not in a usual place. |
 | `KANVAS_PY=/path/to/kanvas.py` | Also checks lock and format compatibility with the Kanvas CLI (`kanvas.py` from Kanvas v0.5.0, for example `.agents/skills/kanvas/kanvas.py` after `kanvas init`). Without it that test is skipped. |
-| `KANVAS_UI_SHOTS=/some/dir` | Also saves the listing screenshots (1600×1000) there. |
+| `KANVAS_UI_SHOTS=/some/dir` | Also saves the listing screenshots (1600×1000, dark theme) there, and the cover's Graph (`cover-graph.png`, 1272×834). |
 
 The tests never read or write your own boards or `~/.kanvas-for-orca`: they use temporary folders and set
 `KANVAS_FOR_ORCA_HOME` to a temporary one.
@@ -74,8 +74,8 @@ The tests never read or write your own boards or `~/.kanvas-for-orca`: they use 
 
 ```bash
 KANVAS_UI_SHOTS=/tmp/shots orca plugin test .
-cp /tmp/shots/{graph,board,selector,new-board}.png images/
-node tools/images.mjs           # icon.png and cover.png (the cover uses images/graph.png)
+cp /tmp/shots/{graph,board,selector,new-board}.png images/ && cp /tmp/shots/cover-graph.png tools/
+node tools/images.mjs           # icon.png and cover.png (the cover uses tools/cover-graph.png)
 orca plugin validate .
 ```
 

@@ -1,6 +1,6 @@
 # Kanvas for Orca
 
-![Kanvas for Orca: a project's task graph in an Orca editor tab](images/cover.png)
+![Kanvas for Orca: a project's task graph in the dark theme, open in an Orca window](images/cover.png)
 
 [Kanvas](https://github.com/XMihura/Kanvas) is a task board that a person shares with their coding agents: one
 `kanvas.json` file per project, a Graph view of tasks and their dependencies, a Board view with columns, and a CLI

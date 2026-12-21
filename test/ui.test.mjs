@@ -2,7 +2,7 @@
 // this folder under Orca's frame Content-Security-Policy, its `orca.plugin.request` reaches the real worker
 // (mountWorker) on copies of the fictional sample board, and every other request is refused and recorded. Real
 // mouse and keyboard input through the DevTools protocol; "agents" write the board file as the Kanvas CLI does.
-// KANVAS_UI_SHOTS=<dir> also saves the listing screenshots, 1600x1000 (docs/development.md).
+// KANVAS_UI_SHOTS=<dir> also saves the listing screenshots, 1600x1000, in the dark theme, and the cover's Graph (docs/development.md).
 // With KANVAS_PY=<kanvas.py> it also checks that what the page writes is what the Kanvas CLI writes.
 // Skipped when Chromium is missing (CHROME=<path> names another one).
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -584,6 +584,8 @@ test('listing screenshots: Graph, Board, the board menu and New board', { skip: 
   try {
     // The listing's 16:10 size, whatever room the headless window leaves.
     await b.send('Emulation.setDeviceMetricsOverride', { width: 1600, height: 1000, deviceScaleFactor: 1, mobile: false })
+    // The dark theme, as the page picks it on a dark system with no theme chosen.
+    await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] })
     const t = tools(b), state = await openPlugin(b, trail, { results, launcher: 'trailhead launcher' })
     const shot = async (name) => {
       mkdirSync(shots, { recursive: true })
@@ -591,6 +593,7 @@ test('listing screenshots: Graph, Board, the board menu and New board', { skip: 
       writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, 'base64'))
     }
     await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    assert.equal(await t.evaluate(`document.documentElement.dataset.theme`), 'dark')
     await t.click('#zoom-fit')
     await sleep(900)
     await shot('graph')
@@ -616,6 +619,12 @@ test('listing screenshots: Graph, Board, the board menu and New board', { skip: 
     await shot('new-board')
     await t.key('Escape', 'Escape', 27)
     assert.deepEqual(readdirSync(web), [], 'the dialog closed by Escape made nothing')
+    // The Graph at the size of the editor in the cover's Orca window (tools/images.mjs), fitted whole.
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1272, height: 834, deviceScaleFactor: 1, mobile: false })
+    await sleep(450)
+    await t.click('#zoom-fit')
+    await sleep(900)
+    await shot('cover-graph')
     assert.deepEqual(state.refused, [])
     assert.deepEqual(state.problems, [])
   } finally {
