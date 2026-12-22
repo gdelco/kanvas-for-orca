@@ -32,7 +32,8 @@ export function auto(orca, { started, approved }) {
     settings,
     changed,
     state: started.state,
-    launchedAt: started.launchedAt,
+    reachedAt: started.reachedAt,
+    goOn: (board, id, kinds) => started.goOn(board, id.toUpperCase(), kinds),
     start: (board, id, s) => started.startAuto(board, id, s),
 
     /** A message to the bot of this board: one chat for all of them, so that the bot remembers. */
@@ -75,7 +76,8 @@ export function auto(orca, { started, approved }) {
         if (next.bot?.id !== was.bot?.id && !Object.hasOwn(input, 'chat')) next.chat = null
         if (!isChat(next.chat)) throw fail('Choose a chat')
         if (next.who === 'agent' || next.agent !== null) checkAgent(next)
-        if (next.who !== 'nobody' && (await approved().now(board)).automation) throw fail('This board has an automation in approvals.json. Take it out of there first')
+        // A bot can hear of the rest there: approvals stay with the automation.
+        if (next.who === 'agent' && (await approved().now(board)).automation) throw fail('This board has an automation in approvals.json. Take it out of there first')
         if (next.who !== was.who || next.bot?.id !== was.bot?.id) await approved().drop(board, next.who === was.who)
         await save(board, next)
         if (next.who !== 'nobody') approved().wake(board)
@@ -83,25 +85,34 @@ export function auto(orca, { started, approved }) {
       })
     },
 
-    /** The board has an automation now, which goes first. */
+    /** The board has an automation now, which starts agents on its approvals. */
     async yield(board) {
-      if ((await settings(board)).who !== 'nobody') await self.set(board, { who: 'nobody' })
+      if ((await settings(board)).who === 'agent') await self.set(board, { who: 'nobody' })
     },
 
     /** Each card's agent, and the cards approved that have none yet: `queued`, or `stopped` when none will start, with
-     *  `why`. Where somebody works, also what the page says when a card is approved: `auto`. */
+     *  `why`. `how` is what comes next for a card with an agent, after what the person wrote on it. Where somebody works,
+     *  also what the page says when a person does something: `auto`. */
     async cards(file) {
       const board = await fs.realpath(file)
       const [cards, { settings: s, automation, hold, queue }] = await Promise.all([started.state(board), approved().now(board)])
-      if (automation || s.who === 'nobody') return cards
+      for (const c of Object.values(cards)) if (c.again) c.how = 'It is a new agent: the one before had ended'
+      if (s.who === 'nobody') return cards
       const bot = s.who === 'bot' ? s.bot.name : null
-      let free = bot ? Infinity : s.limit - Object.values(cards).filter((c) => holdsPlace(c.state)).length
-      for (const { id, unmet, error, ended } of queue) {
-        if (cards[id]?.live) continue
+      let free = bot ? Infinity : s.limit - Object.values(cards).filter(holdsPlace).length
+      for (const { id, kind, unmet, error, ended, told } of queue) {
+        const c = cards[id]
+        if (kind && !bot) {
+          if (c) c.how = ended ? `It was not told what you wrote: ${error}` : told ? `It was told what you wrote${c.late ? '. Orca keeps the message until it can read it' : ''}` : hold ? `It is not told what you wrote yet: ${hold}`
+            : holdsPlace(c) ? 'It goes on with what you wrote when its turn ends' : free-- > 0 ? 'It goes on with what you wrote in a few seconds' : `It goes on with what you wrote when there is a place: ${s.limit} at once`
+          continue
+        }
+        if (c?.live && !kind) continue
         const why = (ended && error) || hold || (unmet ? `it waits for ${unmet.join(', ')}` : error || (free-- > 0 ? 'in a few seconds' : `it waits for a place: ${s.limit} at once`))
+        if (c?.live) { c.how = `${bot} is ${error ? 'not ' : ''}told what you wrote: ${why}`; continue }
         cards[id] = { state: ended ? 'stopped' : error ? 'unsent' : 'queued', live: false, terminal: false, agent: bot ?? s.agent, bot: !!bot, model: null, project: null, name: null, error: null, why }
       }
-      return { ...cards, auto: { ...(bot ? { bot } : { limit: s.limit, free: Math.max(0, free) }), hold } }
+      return { ...cards, auto: { ...(bot ? { bot, automation: !!automation } : { limit: s.limit, free: Math.max(0, free) }), hold } }
     },
   }
   return self

@@ -309,6 +309,7 @@ on('the Kanvas panel: nobody at first; an agent for each card with its project, 
 }, { cards: 2 })
 
 test('which states of an agent hold a place', () => {
-  for (const s of ['starting', 'working', 'waiting', 'blocked', 'open', 'unknown']) assert.equal(holdsPlace(s), true, s)
-  for (const s of ['done', 'closed', 'removed', 'failed', 'lost']) assert.equal(holdsPlace(s), false, s)
+  for (const state of ['starting', 'working', 'waiting', 'blocked', 'open', 'unknown']) assert.equal(holdsPlace({ state }), true, state)
+  for (const state of ['done', 'closed', 'removed', 'failed', 'lost']) assert.equal(holdsPlace({ state }), false, state)
+  assert.equal(holdsPlace({ state: 'open', ended: true }), false)
 })

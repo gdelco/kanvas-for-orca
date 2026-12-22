@@ -9,7 +9,7 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | --- | --- |
 | `orca-plugin.json` | The manifest (v2). |
 | `worker.mjs` | The plugin's worker: finds boards, reads and writes `kanvas.json` with the CLI's lock, images, the board menu, New board, Open Kanvas, the status bar item. |
-| `agents.mjs` | Agents started from a card: what the dialog offers, the launch, and each card's agent. |
+| `agents.mjs` | Agents started from a card: what the dialog offers, the launch, each card's agent, and how it goes on when a person answers. |
 | `models.mjs` | How each agent's own tool is asked for its models and efforts, and how its answer is read. No model or level is written here. |
 | `auto.mjs` | Who works on each board: the settings of the panel, and what waits. |
 | `bots.mjs` | The person's Orca bots: the list, and the message each one gets by Orca's own mail. |

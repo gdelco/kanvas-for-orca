@@ -36,6 +36,15 @@ export const PATCHES = [
     'server: "Synced with kanvas.json through Orca. Agent changes appear within a second.",'],
   ['const serveHint = (lead) => [lead, h("code", {}, "kanvas serve"), " in the project folder, or ",\n  h("code", {}, "python .agents/skills/kanvas/kanvas.py serve"), " if the command is not installed."];',
     'const serveHint = (lead) => ["Close this tab and open Kanvas again from Orca\'s status bar."];'],
+  // What the person writes on a card, for whoever works on the board (the Kanvas panel): a note or a reply, a card sent back
+  // from Review, changes asked for. As approvals below, the save names the card; an edited note, or one an agent writes, does not.
+  ['const queued = await commit(ops.note(t.id, v), {', 'const reply = openQuestion(t), queued = await commit(orcaKanvasWrote(t.id, ops.note(t.id, v)), {'],
+  ['      if (queued && !failed) {\n        images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);\n        noteBox.blur();\n',
+    '      if (queued && !failed) {\n        images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);\n        noteBox.blur();\n        if (reply) orcaKanvasReplied(t);\n'],
+  ['const said = document.createTextNode(moveWords(t.state, state)[0].replace("%", t.id));',
+    'const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words) : words);'],
+  ['const ok = await undoable(ops.state(t.id, seenOf(t), state, note), said,', 'const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, said,'],
+  ['undoable(ops.note(t.id, `${CHANGES} ${request}`), `Asked for changes to ${t.id}`, {', 'undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), orcaKanvasAsked(t, `Asked for changes to ${t.id}`), {'],
   // Explicit approvals (the Approve button and A key; Approve all / Approve N): their change carries the task ids,
   // and the save sends them in a header so the worker can tell an approval from any other write. Their words also say
   // what the approval starts by itself on this board (orcaKanvasThen). Drag, "Move to",
@@ -47,7 +56,7 @@ export const PATCHES = [
     'return undoable(orcaKanvasApproval(tasks.map((t) => t.id), ops.approve(tasks.map(seenOf))), orcaKanvasThen(tasks, unmet, `Approved ${plural(tasks.length, "proposal")}`));'],
   ['`${shown} move to To do, where agents can start them.`', 'orcaKanvasThen(tasks, unmet, `${shown} move to To do, where agents can start them.`)'],
   ['headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}),',
-    'headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}, fn.orcaKanvasApprove ? { "X-Kanvas-Approve": fn.orcaKanvasApprove.join(" ") } : {}),'],
+    'headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}, fn.orcaKanvasApprove ? { "X-Kanvas-Approve": fn.orcaKanvasApprove.join(" ") } : {}, fn.orcaKanvasWrote ? { "X-Kanvas-Wrote": fn.orcaKanvasWrote } : {}),'],
   // Board selector: the page's own board menu, with the Kanvas boards of Orca (bridge.js) as its open boards. A
   // board is named by its workspace id instead of an address, and opens in its own tab.
   ['const boardHere = () => decodeURIComponent(location.pathname.split("/")[1] || "");', 'const boardHere = () => orcaKanvasHere();'],

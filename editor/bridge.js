@@ -95,11 +95,11 @@
     if (u === 'api/board') {
       await within(whereabouts(), opts.signal)
       // An explicit approval (see orcaKanvasApproval) names its tasks; the worker checks this very write approved them.
-      const approve = headers.get('X-Kanvas-Approve')
+      const approve = headers.get('X-Kanvas-Approve'), wrote = headers.get('X-Kanvas-Wrote')
       if (method === 'PUT') return answer(async () => {
         const text = String(opts.body), bytes = new TextEncoder().encode(text)
         const board = bytes.length > CHUNK ? { upload: await send(bytes) } : { text }
-        return ask('board.write', Object.assign({ ifMatch: headers.get('If-Match') }, board, approve ? { approve: approve.split(' ') } : {}))
+        return ask('board.write', Object.assign({ ifMatch: headers.get('If-Match') }, board, approve ? { approve: approve.split(' ') } : {}, wrote ? { wrote: [wrote] } : {}))
       })
       return answer(() => ask('board.read', { ifNoneMatch: headers.get('If-None-Match') }, opts.signal))
     }
@@ -148,11 +148,26 @@
   // replays it on a 409), so the ids travel with every attempt of that save and with no other one.
   page.orcaKanvasApproval = (ids, fn) => Object.assign((b) => fn(b), { orcaKanvasApprove: ids })
 
+  // The same for a note the person writes on a card, which the worker tells apart: a reply to a question, a card sent back or
+  // only a note.
+  page.orcaKanvasWrote = (id, fn) => Object.assign((b) => fn(b), { orcaKanvasWrote: id })
+
+  // What comes of it, after the words of that action: whoever works on the board (the Kanvas panel) is told, or why not.
+  page.orcaKanvasTold = (/** @type {any} */ t, /** @type {string} */ said) => {
+    const now = agents?.auto, a = agents?.[t.id.toUpperCase()], who = now?.bot ?? 'Its agent'
+    if (!now) return said
+    const none = now.bot ? null : !a || a.why || ['failed', 'lost'].includes(a.state) ? 'no agent was started here on this card' : a.state === 'removed' ? 'the workspace of its agent is gone' : null
+    return `${said}. ${none ? `Nobody is told: ${none}` : now.hold ? `${who} is not told yet: ${now.hold}` : now.bot ? `${who} is told in a few seconds` : `${who} goes on with it ${a.state === 'done' || a.state === 'closed' || a.ended ? 'in a few seconds' : 'when its turn ends'}`}`
+  }
+  // On a proposal, which no agent has yet: only a bot hears it.
+  page.orcaKanvasAsked = (t, said) => (agents?.auto?.bot ? page.orcaKanvasTold(t, said) : said)
+  page.orcaKanvasReplied = (t) => { if (agents?.auto) kanvas().toast(`${page.orcaKanvasTold(t, `Replied to ${t.id}`)}.`) }
+
   // Where a bot is told what a person approves, or an agent starts on each card (the Kanvas panel), what is about to happen
   // goes with the words of that Approve, whose Undo is there. `unmet` is the page's own: the dependencies of a card that are not done.
   page.orcaKanvasThen = (/** @type {any[]} */ tasks, /** @type {(t: any) => string[]} */ unmet, /** @type {string} */ said) => {
     const now = agents?.auto
-    if (!now) return said
+    if (!now || now.automation) return said
     const agentsStart = (n) => (n === 1 ? '1 agent starts' : `${n} agents start`), wait = (n, what) => n > 0 && `${n} ${n === 1 ? 'waits' : 'wait'} for ${what}`
     const blocked = tasks.filter((t) => unmet(t).length).length, first = Math.min(tasks.length - blocked, now.free), [t] = tasks
     const then = now.bot ? (now.hold ? `${now.bot} is not told yet: ${now.hold}` : blocked === tasks.length ? `${now.bot} is told once ${tasks.length > 1 ? 'the cards they wait for are' : `${unmet(t).join(', ')} ${unmet(t).length > 1 ? 'are' : 'is'}`} done` : [`${now.bot} is told in a few seconds`, wait(blocked, 'other cards')].filter(Boolean).join('; '))
@@ -221,13 +236,14 @@
   /** @type {null | Record<string, any>} */
   let agents = null // until the worker says
   const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started', queued: 'Queued', stopped: 'Not started', unsent: 'Not sent' }
+  const wordOf = (a) => (a.ended ? 'Ended' : WORDS[a.state])
   const agentSays = (/** @type {any} */ a) => ({
     starting: 'is starting: Orca is making its workspace or running the project\'s setup',
     working: 'is working',
     waiting: 'is waiting for you',
     blocked: 'is waiting for you',
     done: 'has finished its turn',
-    open: 'has its terminal open; Orca has no status for it',
+    open: a.ended ? 'has ended; its terminal is still open' : 'has its terminal open; Orca has no status for it',
     unknown: 'did not answer: Orca could not say how it is',
     closed: 'is gone: its terminal is closed',
     removed: `is gone: its workspace ${a.name} no longer exists`,
@@ -236,9 +252,9 @@
     queued: `${a.bot ? 'is told about this card' : 'starts here by itself'}: ${a.why}`,
     stopped: `${a.bot ? 'was not told about this card' : 'did not start by itself'}: ${a.why}`,
     unsent: `is not told yet: ${a.why}. It is tried every minute`,
-  })[a.state]
+  })[a.state] + (a.how ? `. ${a.how}` : '')
   // One that is gone says nothing on a card that is done.
-  const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
+  const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || a.why || t.state !== 'done') ? a : null }
 
   // The pull or merge requests a card links to, newest note first and then the description. The text is anyone's: only
   // an https address with the shape of a request counts, and the link is made again from its host and path.
@@ -275,11 +291,11 @@
   page.orcaKanvasCard = (t) => {
     const { h } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
     return [
-      a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), WORDS[a.state]) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), WORDS[a.state]))),
+      a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), wordOf(a)) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), wordOf(a)))),
       pr && own(h('a', { class: 'orca-chip', tabindex: -1, draggable: 'false', href: pr.href, title: pr.href, 'aria-label': pr.says }, `${pr.label}${more.length ? ` +${more.length}` : ''}`)),
     ]
   }
-  page.orcaKanvasSays = (t) => { const a = agentOf(t), [pr] = requests(t); return [a && `agent ${WORDS[a.state].toLowerCase()}`, pr?.says].filter(Boolean).join(', ') || null }
+  page.orcaKanvasSays = (t) => { const a = agentOf(t), [pr] = requests(t); return [a && `agent ${wordOf(a).toLowerCase()}`, pr?.says].filter(Boolean).join(', ') || null }
 
   // In the card's panel, under where the task stands.
   page.orcaKanvasPanel = (t) => {

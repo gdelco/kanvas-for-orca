@@ -2,7 +2,7 @@
 // a stand-in Orca with its mail for bots (orca.mjs). Each bot is a fake: it claims with the receiver, as the message says.
 import { assert, mockHost, mount } from 'orca/testing'
 import { execFile } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { AUTOMATION, cardsOn as on, registry, sleep, until } from './orca.mjs'
 import { receiverFile } from '../approvals.mjs'
@@ -18,7 +18,7 @@ const claim = (t, id, ...rest) => new Promise((resolve) => execFile(process.exec
 on('a bot: one message with what was approved, in one chat of this board, and nothing else of the board', async (t) => {
   t.edit((b, task) => { b.title = 'Secret title'; task('MP-11').title = 'Secret card'; task('MP-11').desc = 'Secret words' })
   await t.who(BOT)
-  assert.deepEqual((await t.ask('agent.state')).auto, { bot: 'Marta', hold: null })
+  assert.deepEqual((await t.ask('agent.state')).auto, { bot: 'Marta', automation: false, hold: null })
   assert.equal(existsSync(receiverFile()), false, 'nothing is written before there is something to say')
   await t.approve('MP-11')
   await t.approve('MP-12')
@@ -183,13 +183,96 @@ on('changing who works on the board with things waiting: nothing is done twice',
   assert.equal(mails(t).length, 4)
 }, { cards: 5 })
 
-on('a board in approvals.json keeps its automation, and a prompt from before never gets a message for a bot', async (t) => {
+on('replies, cards sent back and notes: one message for all that is done in a row, which says what happened, never what was written', async (t) => {
+  await t.who(BOT)
+  t.asks('MP-11')
+  t.edit((b, task) => { task('MP-12').state = 'review'; task('MP-13').state = 'review' })
+  await t.note('MP-11', 'Secret reply')
+  await t.note('MP-11', 'Secret second reply')
+  await t.sendBack('MP-12')
+  await t.sendBack('MP-13')
+  await t.note('MP-14', 'Secret note')
+  await t.approve('MP-14')
+  assert.deepEqual(await see(t, 'MP-11'), ['queued', 'in a few seconds'])
+  // Undone in time, or its note deleted.
+  await t.save((task) => { task('MP-13').state = 'review'; task('MP-13').notes.pop() })
+  await until(() => mails(t).length)
+  await sleep(400)
+  assert.equal(mails(t).length, 1)
+  const [m] = mails(t)
+  assert.match(m.body, /\nApproved: MP-14\nReplied to a question on: MP-11\nSent back from Review: MP-12\nWrote a note on: MP-14\n/)
+  assert.ok(!/secret|MP-13/i.test(m.body), m.body)
+  t.edit((b, task) => { task('MP-12').state = 'doing' })
+  const got = await claim(t, m.claim)
+  assert.deepEqual([got.ready, got.replied, got.sentBack, got.noted, got.skipped], [['MP-14'], ['MP-11'], [], ['MP-14'], [{ id: 'MP-12', why: 'taken or finished meanwhile (doing)' }]])
+  // Not what an agent writes, nor a save that names a card where the person wrote nothing.
+  t.edit((b, task) => { task('MP-11').notes.push({ at: new Date().toISOString(), by: 'claude', text: 'x' }) })
+  await t.save((task) => { task('MP-14').desc = 'x' }, { wrote: ['MP-14', 'MP-11'] })
+  await t.save((task) => { task('MP-13').notes.push({ at: new Date().toISOString(), by: 'human', text: 'an import' }) })
+  await sleep(500)
+  assert.equal(mails(t).length, 1)
+  // Start agent… on a card sent back that the bot has: it may be about to go on with it.
+  await t.sendBack('MP-13')
+  await until(() => mails(t).length === 2)
+  await claim(t, mails(t)[1].claim)
+  await assert.rejects(t.start({ task: 'MP-13' }), /Marta already has MP-13/)
+}, { cards: 4 })
+
+on('a board in approvals.json: its approvals stay with the automation, and a bot can hear of the rest', async (t) => {
+  const config = path.join(t.home, 'approvals.json'), old = JSON.stringify({ version: 1, delaySeconds: 6, boards: [{ board: t.file, automation: AUTOMATION }] })
+  writeFileSync(config, old)
+  await t.note('MP-11')
+  await sleep(300)
+  assert.equal(t.orca.sends, 0, 'as before, until the person says so')
+  await t.who(BOT)
+  await t.note('MP-11')
+  await t.approve('MP-12')
+  await until(() => mails(t).length)
+  await sleep(300)
+  assert.match(mails(t)[0].body, /\nWrote a note on: MP-11\n\n/)
+  const reg = registry(t)
+  assert.deepEqual(reg.approvals.map((a) => [a.task, a.kind, a.by]), [['MP-11', 'note', 'bot'], ['MP-12', undefined, undefined]])
+  // What an old prompt runs: only its own approvals, as they always were.
+  assert.deepEqual(await claim(t, null, 'pending', '--board', t.file), { code: 0 }, 'an empty list: the message is not in it')
+  const notice = '22222222-2222-4333-8444-555555555555'
+  Object.assign(reg.approvals[1], { status: 'noticed', notice })
+  reg.notices.push({ id: notice, tasks: ['MP-12'], at: '2026-01-01T00:00:00Z', automation: AUTOMATION, status: 'sent', attempts: 1 })
+  writeFileSync(t.registry, JSON.stringify(reg))
+  assert.deepEqual(await claim(t, null, 'pending', '--board', t.file), { code: 0, 0: notice })
+  assert.deepEqual(Object.keys(await claim(t, notice)), ['code', 'ok', 'notice', 'board', 'approvedAt', 'ready', 'skipped', 'scope'])
+  assert.equal(readFileSync(config, 'utf8'), old)
+  assert.deepEqual((await t.ask('agent.state')).auto, { bot: 'Marta', automation: true, hold: null })
+}, { cards: 2 })
+
+on('the panel on a board with an automation: whose it is, and one button to tell that bot the rest', async (t) => {
+  writeFileSync(path.join(t.home, 'approvals.json'), JSON.stringify({ version: 1, boards: [{ board: t.file, automation: AUTOMATION }] }))
+  t.orca.botOfAutomation = 'b-2'
+  const p = await panelOf(t), settings = () => t.orca.worker.request('auto.boards', {}, { panel: 'boards' }).then(([b]) => b.settings)
+  await p.see(() => p.text().includes('automation of Otis'))
+  assert.match(p.text(), /The automation, its prompt and approvals\.json stay as they are/)
+  assert.equal(p.find({ type: 'RadioGroup' }), null)
+  await p.press({ text: 'Tell Otis those too' })
+  await p.see(() => p.find({ type: 'Select', label: 'Bot' }))
+  assert.deepEqual([(await settings()).who, (await settings()).bot.name], ['bot', 'Otis'])
+  await p.press({ text: 'Stop telling' })
+  assert.equal((await settings()).who, 'nobody')
+  // An automation with no bot: the person chooses one.
+  t.orca.botOfAutomation = null
+  await p.press({ label: 'Refresh' })
+  await p.see(() => p.text().includes('Tell a bot those too'))
+  await p.press({ text: 'Tell a bot those too' })
+  await p.see(() => p.find({ type: 'Select', label: 'Bot' }))
+  await p.select({ type: 'Select', label: 'Bot' }, 'b-1')
+  assert.equal((await settings()).bot.name, 'Marta')
+  assert.deepEqual([p.errors, p.warnings, p.refusals], [[], [], []])
+})
+
+on('a board that gets an automation later keeps its automation, and a prompt from before never gets a message for a bot', async (t) => {
   await t.who(BOT)
   await t.approve('MP-11')
   await until(() => mails(t).length)
   writeFileSync(path.join(t.home, 'approvals.json'), JSON.stringify({ version: 1, delaySeconds: 6, boards: [{ board: t.file, automation: AUTOMATION }] }))
   assert.deepEqual(await claim(t, null, 'pending', '--board', t.file), { code: 0 }, 'an empty list')
-  await assert.rejects(t.who({ ...BOT, bot: { id: 'b-2', name: 'Otis' } }), /This board has an automation in approvals\.json/)
   await t.approve('MP-12')
   assert.equal(registry(t).approvals[1].by, undefined)
   await sleep(400)
@@ -197,12 +280,17 @@ on('a board in approvals.json keeps its automation, and a prompt from before nev
   assert.equal((await claim(t, mails(t)[0].claim)).code, 0, 'what the bot was sent is still its own')
 }, { cards: 2 })
 
-on('the Kanvas panel: a bot from a list, its chat, Pause; one with a new name; one that is gone', async (t) => {
+/** The Kanvas panel on this worker. */
+async function panelOf(t) {
   const names = ['boards.list', 'board.destinations', 'approvals.status', 'auto.boards', 'auto.choices', 'auto.bots', 'auto.set']
   const p = await mount(panel, { host: mockHost({ requests: Object.fromEntries(names.map((n) => [n, (input) => t.orca.worker.request(n, input, { panel: 'boards' })])) }) })
   await p.settled()
-  const text = () => JSON.stringify(p.tree()), radio = { type: 'RadioGroup' }, bot = { type: 'Select', label: 'Bot' }, options = (label) => p.find({ type: 'Select', label })?.props.options.map((o) => o.label)
-  const see = async (what) => { for (let i = 0; i < 300 && !what(); i++) { await sleep(10); await p.settled() } assert.ok(what(), text()) }
+  const text = () => JSON.stringify(p.tree())
+  return Object.assign(p, { text, see: async (what) => { for (let i = 0; i < 300 && !what(); i++) { await sleep(10); await p.settled() } assert.ok(what(), text()) } })
+}
+
+on('the Kanvas panel: a bot from a list, its chat, Pause; one with a new name; one that is gone', async (t) => {
+  const p = await panelOf(t), { text, see } = p, radio = { type: 'RadioGroup' }, bot = { type: 'Select', label: 'Bot' }, options = (label) => p.find({ type: 'Select', label })?.props.options.map((o) => o.label)
   const settings = () => t.orca.worker.request('auto.boards', {}, { panel: 'boards' }).then(([b]) => b.settings)
   t.orca.bots[1].paused = true
   await p.select(radio, 'bot')

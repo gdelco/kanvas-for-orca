@@ -13,8 +13,11 @@
 // - "An agent for each card" (`by: 'agent'`): no notice is made. This worker starts an agent on each card itself, a few at
 //   once, and the rest wait in the order they were approved.
 // - "A bot" (`by: 'bot'`): one message for all that is due, by Orca's own mail for bots (bots.mjs), with only this board's
-//   path, the ids of its cards and how to `claim` it here. Messages are apart from the notices: `pending` never lists
+//   path, the ids of its cards, what the person did on each and how to `claim` it here. Messages are apart from the notices: `pending` never lists
 //   them, so an automation's prompt from before never gets one.
+// Both also hear of what a person writes on a card in the editor (`kind`): a reply to an agent's question, a card sent back
+// from Review and, a bot, any other note. With an agent for each card, the card's own agent goes on. A board with an
+// automation can have a bot for these too; its approvals stay with the automation.
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs, realpathSync, unwatchFile, watch, watchFile } from 'node:fs'
@@ -33,9 +36,10 @@ const RETRY_MS = 60000
 // When the folder cannot be watched (fs.watch throws or fails later, e.g. EMFILE once the inotify limits are
 // reached), the configured board alone is checked by its stat at this pace instead.
 export const POLL_MS = 2000
-// The file watchers in use, and how long an approval waits on a board with no automation, or after a refusal; tests
-// replace them.
-export const io = { watch, watchFile, unwatchFile, delayMs: DEFAULT_DELAY_S * 1000, retryMs: RETRY_MS }
+// The file watchers in use, and how long an approval waits on a board with no automation, or after a refusal;
+// and how long since this worker started an agent that Orca does not list may still be coming back (Orca opened again).
+// Tests replace them.
+export const io = { watch, watchFile, unwatchFile, delayMs: DEFAULT_DELAY_S * 1000, retryMs: RETRY_MS, backMs: 60000 }
 // Why everything waits on a whole board.
 const PAUSED = 'this board is paused in the Kanvas panel'
 const BROKEN = 'approvals.json is not valid, so nobody knows if this board has an automation; correct it'
@@ -68,11 +72,18 @@ export async function keepReceiver(always = false) {
 const open = (a) => a.status === 'pending' || a.status === 'waiting'
 /** Approvals that no automation serves: `by` says who. Null or none is the automation. */
 const byOf = (a) => a.by ?? null
+/** What a person did, as the message to a bot and its claim name it; an approval has no `kind`. */
+export const DID = { approved: undefined, replied: 'reply', sentBack: 'back', noted: 'note' }
 /** What went to an automation or to a bot, by the id each approval in it has as its `notice`. */
 const sentOf = (reg) => [...reg.notices, ...(reg.messages ?? [])]
 const isOut = (n) => ['sending', 'sent', 'failed'].includes(n.status)
-/** Whether an agent in this state counts for the limit of a board. One that finished its turn does not. */
-export const holdsPlace = (state) => ['starting', 'working', 'waiting', 'blocked', 'open', 'unknown'].includes(state)
+/** Whether a card's agent counts for the limit of a board. One that finished its turn, or ended, does not. */
+export const holdsPlace = (c) => !c.ended && ['starting', 'working', 'waiting', 'blocked', 'open', 'unknown'].includes(c.state)
+/** Whether an agent waits for a reply on this card: its last note is a question. As in the page (openQuestion). */
+export const isAsking = (t) => {
+  const last = (t.state || 'todo') === 'doing' && Array.isArray(t.notes) ? t.notes.filter((n) => n && typeof n === 'object').at(-1) : null
+  return !!last && last.by !== 'human' && String(last.text || '').startsWith('Question:')
+}
 const exists = (file) => fs.access(file).then(() => true, () => false)
 export const findTask = (board, id) => board.tasks.find((t) => String(t.id).toUpperCase() === String(id).toUpperCase())
 // What the human approved: a later change of title or description is a change of scope, which needs a new look.
@@ -142,6 +153,29 @@ export function approvedBy(before, after, ids) {
   return [...new Set(ids.filter((id) => typeof id === 'string' && ID_RE.test(id))
     .map((id) => [findTask(was, id), findTask(after, id)])
     .filter(([a, z]) => a?.state === 'proposed' && z?.state === 'todo').map(([, z]) => z.id))]
+}
+
+/** What a person wrote on these cards, in what `after` has and `before` (the bytes on disk) had not: { task, kind, note },
+ *  where `note` is when the note was written, which names it. */
+export function wroteOn(before, after, ids) {
+  let was
+  try { was = JSON.parse(before.toString('utf8')) } catch { return [] }
+  if (!Array.isArray(was?.tasks) || !Array.isArray(ids)) return []
+  return [...new Set(ids.filter((id) => typeof id === 'string' && ID_RE.test(id)))].flatMap((id) => {
+    const a = findTask(was, id), z = findTask(after, id), last = z?.notes?.at(-1)
+    // One more note after a reply that the agent did not answer yet is still the reply.
+    const asked = a && { ...a, notes: a.notes?.slice(0, a.notes.findLastIndex((n) => n?.by !== 'human') + 1) }
+    if (!a || last?.by !== 'human' || typeof last.at !== 'string' || !(z.notes.length > (a.notes?.length ?? 0))) return []
+    return [{ task: z.id, kind: a.state === 'review' && z.state === 'todo' ? 'back' : isAsking(asked) ? 'reply' : 'note', note: last.at }]
+  })
+}
+
+/** Why what a person wrote no longer counts, or null. */
+function takenBack(board, a) {
+  const t = findTask(board, a.task)
+  if (!t) return 'deleted'
+  if (!t.notes?.some((n) => n.by === 'human' && n.at === a.note)) return 'undone: that note is gone'
+  return a.kind !== 'back' || t.state === 'todo' ? null : t.state === 'review' ? 'undone: back in Review' : `taken or finished meanwhile (${t.state})`
 }
 
 /** The rule of `kanvas ready`: a task is ready when it is To do and every dependency is done (a missing one counts
@@ -245,14 +279,18 @@ export async function claim(entry, id) {
     // Read again now that the claim exists: a card started from the board meanwhile (withdraw) is no longer this one's.
     const { approvals: latest } = await loadRegistry(board)
     const now = JSON.parse(await fs.readFile(board, 'utf8'))
-    const ready = [], skipped = []
-    for (const tid of notice.tasks) {
-      const t = findTask(now, tid), r = readiness(now, tid), a = latest.find((x) => x.notice === id && x.task.toUpperCase() === tid.toUpperCase())
+    const ready = [], skipped = [], wrote = notice.bot ? { replied: [], sentBack: [], noted: [] } : {}
+    for (const a of notice.bot ? latest.filter((x) => x.notice === id && x.kind) : []) {
+      const why = a.status === 'dropped' ? a.reason : takenBack(now, a), list = wrote[Object.keys(DID).find((k) => DID[k] === a.kind)]
+      if (why) skipped.push({ id: a.task, why }); else if (list && !list.includes(a.task)) list.push(a.task)
+    }
+    for (const tid of notice.did ? notice.did.approved ?? [] : notice.tasks) {
+      const t = findTask(now, tid), r = readiness(now, tid), a = latest.find((x) => x.notice === id && !x.kind && x.task.toUpperCase() === tid.toUpperCase())
       const why = !t ? 'deleted' : a?.status === 'dropped' ? a.reason : !a || scopeOf(t) !== a.scope ? CHANGED
         : r.state !== 'ready' ? (r.state === 'blocked' ? `blocked by ${r.unmet.join(', ')}` : `state is ${r.state}`) : null
       if (why) skipped.push({ id: tid, why }); else ready.push(t.id)
     }
-    const result = { ok: true, notice: id, board, approvedAt: notice.at, ready, skipped,
+    const result = { ok: true, notice: id, board, approvedAt: notice.at, ready, ...wrote, skipped,
       scope: 'Only these cards, and only what each one describes. The approval does not cover other cards, merges, deploys, production or any other external action unless the human says so separately.' }
     await handle.writeFile(JSON.stringify({ at: new Date().toISOString(), ...result }, null, 2) + '\n')
     return { code: 0, ...result }
@@ -266,7 +304,7 @@ async function withdraw(board, id) {
   const reg = await loadRegistry(board)
   const mine = reg?.approvals.filter((a) => String(a.task).toUpperCase() === id.toUpperCase()) ?? []
   if (!mine.length) return null
-  const last = mine.at(-1), before = JSON.stringify(reg)
+  const last = mine.filter((a) => !a.kind || a.kind === 'back').at(-1), before = JSON.stringify(reg)
   for (const a of mine) {
     if (!['pending', 'waiting', 'noticed', 'failed'].includes(a.status) || (a.notice && await exists(claimOf(board, a.notice)))) continue
     // No scope: receivers from before 1.2.0, which some automations still name, skip the card too.
@@ -279,9 +317,9 @@ async function withdraw(board, id) {
   }
   if (JSON.stringify(reg) !== before) await saveRegistry(board, reg)
   // Looked at after saving: a claim made since reads the registry as it is now, and leaves this card.
-  if (!last.notice || !(await exists(claimOf(board, last.notice)))) return null
+  if (!last?.notice || !(await exists(claimOf(board, last.notice)))) return null
   const taken = await fs.readFile(claimOf(board, last.notice), 'utf8').then(JSON.parse).catch(() => ({ at: null }))
-  if (taken.ready && !taken.ready.some((x) => x.toUpperCase() === id.toUpperCase())) return null
+  if (taken.ready && ![...taken.ready, ...(taken.sentBack ?? [])].some((x) => x.toUpperCase() === id.toUpperCase())) return null
   const notes = findTask(JSON.parse(await fs.readFile(board, 'utf8')), id)?.notes ?? []
   return notes.some((n) => n.by !== 'human' && Date.parse(n.at) > Date.parse(taken.at)) ? null : { at: taken.at, bot: sentOf(reg).find((n) => n.id === last.notice)?.bot?.name ?? null }
 }
@@ -290,7 +328,8 @@ async function withdraw(board, id) {
  *  takes effect at once; boards that are not in it, and where the person chose nobody (`auto`), are never recorded and never start anything.
  *  @param {any} orca @param {(item: any) => void} show @param {{
  *    settings: (board: string) => Promise<any>, boards: () => Promise<string[]>, yield: (board: string) => Promise<void>,
- *    state: (board: string) => Promise<Record<string, any>>, launchedAt: (board: string, id: string) => Promise<number>,
+ *    state: (board: string) => Promise<Record<string, any>>, reachedAt: (board: string, id: string) => Promise<number>,
+ *    goOn: (board: string, id: string, kinds: string[]) => Promise<{ error: string | null, told: boolean }>,
  *    start: (board: string, id: string, settings: any) => Promise<{ error: string | null }>, changed: () => void,
  *    send: (board: string, message: any) => Promise<void>, noChat: (board: string) => Promise<unknown> }} auto who works on each
  *    board (auto.mjs) */
@@ -304,7 +343,7 @@ export function approvals(orca, show, auto) {
     configWarning = cfg?.error ? { id: 'open', tone: 'warning', tooltip: `Kanvas: agent approvals are off because the config is not valid (${cfg.error.slice(0, 200)})` } : null
     if (cfg?.error) orca.log(`agent approvals off: ${cfg.error}`)
     warn()
-    // A board uses one way or the other: its automation goes first.
+    // An approval goes one way or the other: the board's automation goes first.
     for (const b of cfg?.boards ?? []) await auto.yield(b.board).catch((e) => orca.log(`${b.board}: ${e.message}`))
     return cfg
   }
@@ -313,38 +352,52 @@ export function approvals(orca, show, auto) {
     const cfg = given === undefined ? await readConfig() : given
     if (cfg?.boards?.some((b) => b.board === board)) return entryFor(board, cfg)
     const s = await auto.settings(board)
-    return s.who !== 'nobody' ? { ...s, board, by: s.who, hold: s.paused ? PAUSED : cfg?.error ? BROKEN : null, delayMs: io.delayMs } : null
+    return crewOf(board, s, cfg)
   }
+  const crewOf = (board, s, cfg) => (s.who !== 'nobody' ? { ...s, board, by: s.who, hold: s.paused ? PAUSED : cfg?.error ? BROKEN : null, delayMs: io.delayMs } : null)
+  /** Who hears of what a person writes on a card: never an automation, which only knows approvals. */
+  const readerOf = async (board, cfg) => crewOf(board, await auto.settings(board), cfg === undefined ? await readConfig() : cfg)
   const engineFor = (entry) => {
     let e = engines.get(entry.board)
-    if (!e) { e = engine(orca, entry.board, warn, entryOf, auto); engines.set(entry.board, e) }
+    if (!e) { e = engine(orca, entry.board, warn, entryOf, readerOf, auto); engines.set(entry.board, e) }
     return e
   }
   // At start (Orca opened again, the worker restarted): pick up what was waiting or not delivered.
   config().then((cfg) => { for (const b of cfg?.error || cfg?.paused ? [] : cfg?.boards ?? []) engineFor(b).wake() }).catch(() => {})
   auto.boards().then((list) => { for (const board of list) engineFor({ board }).wake() }).catch((e) => orca.log(`who works on each board: ${e.message}`))
   return {
-    /** Every successful save of the editor, approval or not. */
-    async saved(board, text, ids, editor) {
+    /** Every successful save of the editor, with the approvals in it and what a person wrote on a card (wroteOn). */
+    async saved(board, text, ids, wrote, editor) {
       const real = await fs.realpath(board).catch(() => board)
       const known = engines.get(real)
-      if (!ids?.length) return known?.saved(text)
-      const entry = await entryOf(real, await config())
-      if (!entry) return orca.log(`approved ${ids.join(', ')}: agent approvals are off for this board, nothing is recorded or started`)
-      await engineFor(entry).saved(text)
-      await engineFor(entry).record(ids, text, editor, entry)
+      await known?.saved(text)
+      if (!ids.length && !wrote.length) return
+      const cfg = await config(), entry = ids.length ? await entryOf(real, cfg) : null, reader = wrote.length ? await readerOf(real, cfg) : null
+      if (ids.length && !entry) orca.log(`approved ${ids.join(', ')}: agent approvals are off for this board, nothing is recorded or started`)
+      if (entry) {
+        if (!known) await engineFor(entry).saved(text)
+        await engineFor(entry).record(ids.map((task) => ({ task })), text, editor, entry)
+      }
+      const heard = []
+      for (const w of reader ? wrote : []) {
+        // A card's own agent goes on; it hears no notes, and nobody else hears for it.
+        if (reader.by === 'bot' || (w.kind !== 'note' && await auto.reachedAt(real, w.task))) heard.push(w)
+        else orca.log(`${w.kind} on ${w.task}: nobody is told, ${w.kind === 'note' ? 'it is only a note' : 'no agent was started here on it'}`)
+      }
+      if (heard.length) await engineFor(reader).record(heard, text, editor, reader)
     },
     /** withdraw(), in turn with everything else that writes this board's registry. */
     async withdraw(board, id) {
       const real = await fs.realpath(board)
       return engines.has(real) ? engines.get(real).withdraw(id) : withdraw(real, id)
     },
-    /** What the approvals of this board do now, for the panel and the page: `automation`, or who works on it, why
+    /** What the approvals of this board do now, for the panel and the page: the id of its `automation`, who works on it, why
      *  everything waits (`hold`), and in order the cards approved that nobody has yet: { id, unmet, error }, where
-     *  `ended` says that it is not tried again. */
+     *  `ended` says that it is not tried again; the same with a `kind` for what a person wrote, and `told` once it is sent
+     *  to the card's agent, which has not moved yet. */
     async now(board) {
-      const cfg = await readConfig(), automation = !!cfg?.boards?.some((b) => b.board === board)
-      const settings = await auto.settings(board), entry = automation ? null : await entryOf(board, cfg)
+      const cfg = await readConfig(), automation = cfg?.boards?.find((b) => b.board === board)?.automation ?? null
+      const settings = await auto.settings(board), entry = await readerOf(board, cfg)
       return { automation, settings, hold: entry?.hold ?? null, queue: entry ? await waiting(board) : [] }
     },
     /** Looks at the board soon: its settings changed. */
@@ -369,19 +422,25 @@ async function waiting(board) {
   if (!reg) return []
   const now = JSON.parse(await fs.readFile(board, 'utf8')), out = new Map()
   for (const a of reg.approvals) {
-    const id = String(a.task).toUpperCase(), r = readiness(now, id)
-    out.delete(id)
-    if (!byOf(a) || !['ready', 'blocked'].includes(r.state)) continue
+    const id = String(a.task).toUpperCase(), r = readiness(now, id), { kind } = a
+    if (!kind) out.delete(id)
+    if (!byOf(a) || (kind ? takenBack(now, a) : !['ready', 'blocked'].includes(r.state))) continue
+    if (kind) {
+      out.delete(id)
+      r.unmet = null
+      if (a.status === 'starting') out.set(id, { id, kind })
+      if (a.status === 'told') out.set(id, { id, kind, told: true })
+    }
     const sent = a.status === 'noticed' && reg.messages?.find((m) => m.id === a.notice)
-    if (open(a) || (sent && sent.status !== 'sent' && isOut(sent))) out.set(id, { id, unmet: r.unmet ?? null, error: a.error ?? sent?.error })
-    if (a.status === 'failed') out.set(id, { id, error: a.error, ended: true })
+    if (open(a) || (sent && sent.status !== 'sent' && isOut(sent))) out.set(id, { id, kind, unmet: r.unmet ?? null, error: a.error ?? sent?.error })
+    if (a.status === 'failed') out.set(id, { id, kind, error: a.error, ended: true })
   }
   return [...out.values()]
 }
 
 /** One board: record, wait, check again, start its automation or write to its bot; what fails is retried. Or start an agent
  *  on each card; there a failed start is not retried. */
-function engine(orca, board, changed, entryOf, auto) {
+function engine(orca, board, changed, entryOf, readerOf, auto) {
   /** @type {Promise<unknown>} */
   let chain = Promise.resolve()
   let timer = null
@@ -408,19 +467,21 @@ function engine(orca, board, changed, entryOf, auto) {
     timer.unref?.()
   }
 
-  async function record(ids, text, editor, entry) {
-    const written = JSON.parse(text), now = new Date().toISOString()
+  /** `items`: { task } for an approval, else also `kind` and `note`. */
+  async function record(items, text, editor, entry) {
+    const written = JSON.parse(text), now = new Date().toISOString(), ids = items.filter((x) => !x.kind).map((x) => x.task)
     await serial(async () => {
       const reg = (await loadRegistry(board)) ?? { version: 1, board, approvals: [], notices: [] }
       // Approved again: that one counts, in its new turn.
-      const old = entry.by ? reg.approvals.filter((a) => a.by && ids.includes(a.task) && (open(a) || a.status === 'noticed')) : []
+      const old = entry.by ? reg.approvals.filter((a) => a.by && !a.kind && ids.includes(a.task) && (open(a) || a.status === 'noticed')) : []
       for (const a of old) if (open(a) || !(await exists(claimOf(board, a.notice)))) { Object.assign(a, { status: 'dropped', reason: 'approved again' }); delete a.error }
-      for (const id of ids) reg.approvals.push({ task: id, at: now, editor, scope: scopeOf(findTask(written, id)), status: 'pending', ...(entry.by ? { by: entry.by } : {}) })
+      for (const x of items) reg.approvals.push({ ...x, at: now, editor, ...(x.kind ? {} : { scope: scopeOf(findTask(written, x.task)) }), status: 'pending', ...(entry.by ? { by: entry.by } : {}) })
       await saveRegistry(board, reg)
     })
-    delayMs = entry.delayMs
-    orca.log(`approved ${ids.join(', ')}; ${entry.by === 'agent' ? 'agents start' : entry.by === 'bot' ? `${entry.bot.name} is told` : 'the configured automation starts'} in ${Math.round(delayMs / 1000)} s if they are still ready`)
+    orca.log(`${items.map((x) => `${x.kind ?? 'approved'} ${x.task}`).join(', ')}; ${entry.by === 'agent' ? 'agents start or go on' : entry.by === 'bot' ? `${entry.bot.name} is told` : 'the configured automation starts'} in ${Math.round(entry.delayMs / 1000)} s if they are still ready`)
     if (entry.by) auto.changed()
+    if (entry.by === 'bot') return mailIn(entry.delayMs)
+    delayMs = entry.delayMs
     at(delayMs, true)
   }
 
@@ -431,9 +492,9 @@ function engine(orca, board, changed, entryOf, auto) {
     const written = JSON.parse(text)
     await serial(async () => {
       const reg = await loadRegistry(board)
-      const undone = (reg?.approvals ?? []).filter((a) => open(a) && (findTask(written, a.task)?.state ?? 'proposed') === 'proposed')
+      const undone = (reg?.approvals ?? []).filter((a) => open(a) && (a.kind ? takenBack(written, a) : (findTask(written, a.task)?.state ?? 'proposed') === 'proposed'))
       for (const a of undone) {
-        Object.assign(a, { status: 'dropped', reason: findTask(written, a.task) ? 'undone: back in Proposed' : 'deleted' })
+        Object.assign(a, { status: 'dropped', reason: a.kind ? takenBack(written, a) : findTask(written, a.task) ? 'undone: back in Proposed' : 'deleted' })
         delete a.waitingOn
         delete a.error
         orca.log(`approval of ${a.task} dropped: ${a.reason}`)
@@ -447,9 +508,10 @@ function engine(orca, board, changed, entryOf, auto) {
   // for Orca. The notices are on disk before the run starts, so the run always finds them; one run serves every
   // notice due; a run more (a retry whose first try did start) finds them claimed, since each is claimed once.
   async function flush(force) {
+    await mail(force)
     const entry = await entryOf(board)
-    if (!entry) return
-    if (entry.by) return entry.by === 'agent' ? launch(entry) : mail(entry, force)
+    if (entry?.by === 'agent') return launch(entry)
+    if (!entry || entry.by) return
     const sends = await serial(() => review(force, entry))
     if (!sends.length) return
     const ids = sends.map((n) => n.id), cards = sends.flatMap((n) => n.tasks).join(', ')
@@ -486,13 +548,13 @@ function engine(orca, board, changed, entryOf, auto) {
     const ready = []
     for (const a of reg.approvals.filter((x) => open(x) && byOf(x) === by)) {
       const t = findTask(now, a.task), r = readiness(now, a.task)
-      const drop = !t ? 'deleted'
+      const drop = a.kind ? takenBack(now, a) : !t ? 'deleted'
         : scopeOf(t) !== a.scope ? CHANGED
         : r.state === 'proposed' ? 'undone: back in Proposed'
         : r.state !== 'ready' && r.state !== 'blocked' ? `taken or finished meanwhile (${r.state})` : null
       // A person who left it to an agent or a bot is told why none has it.
       if (drop) { delete a.error; Object.assign(a, by && drop === CHANGED ? { status: 'failed', error: `${CHANGED}: approve it again, or start the agent yourself` } : { status: 'dropped', reason: drop }); delete a.waitingOn; orca.log(`approval of ${a.task} dropped: ${drop}`); continue }
-      if (r.state === 'blocked') {
+      if (r.state === 'blocked' && !a.kind) {
         if (a.status !== 'waiting') orca.log(`approval of ${a.task} waits for ${r.unmet.join(', ')}`)
         Object.assign(a, { status: 'waiting', waitingOn: r.unmet })
         continue
@@ -529,10 +591,11 @@ function engine(orca, board, changed, entryOf, auto) {
     return sends
   }
 
-  // Agents that start by themselves. A card is marked `starting` on disk before Orca is asked, and start() saves the
-  // launch itself just before it asks: after a restart halfway, a card with that launch had its start, and one without it
+  // Agents that start or go on by themselves. A card is marked `starting` on disk before Orca is asked, and start() and goOn()
+  // save theirs just before they ask: after a restart halfway, a card with that launch had its start, and one without it
   // never reached Orca and goes on waiting. So nothing starts twice and nothing is lost.
   let picking = false
+  const began = Date.now()
   async function launch({ hold }) {
     if (hold === PAUSED) return // wake() comes with the change
     if (hold || picking) return at(io.delayMs, false)
@@ -541,53 +604,85 @@ function engine(orca, board, changed, entryOf, auto) {
     try {
       const flying = [...inFlight] // before the agents are asked for: one of these is in this list or already in that one
       const agents = await auto.state(board)
-      due = await serial(() => pick(new Set([...flying, ...Object.keys(agents).filter((id) => holdsPlace(agents[id].state))])))
+      due = await serial(() => pick(agents, new Set([...flying, ...Object.keys(agents).filter((id) => holdsPlace(agents[id]))])))
     } catch (e) {
       orca.log(`no agent started by itself: ${e.message}`)
       at(io.delayMs, false)
     } finally { picking = false }
-    await Promise.all(due.map(async ({ task, settings }) => {
-      let error
-      try { ({ error } = await auto.start(board, task, settings)) } catch (e) { error = e.message }
+    await Promise.all(due.map(async ({ task, kinds, settings }) => {
+      let error, told
+      try { ({ error, told } = await (kinds.length ? auto.goOn(board, task, kinds) : auto.start(board, task, settings))) } catch (e) { error = e.message; if (e.code === 'later') told = 'later' }
       await serial(async () => {
         inFlight.delete(task.toUpperCase())
         const reg = await loadRegistry(board)
-        for (const a of reg?.approvals ?? []) if (a.by === 'agent' && a.task === task && a.status === 'starting') await settle(a, { status: 'failed', error: String(error).slice(0, 500) })
+        const other = told === 'later' ? { status: 'pending' } : { status: 'failed', error: String(error).slice(0, 500) }
+        for (const a of reg?.approvals ?? []) if (a.by === 'agent' && a.task === task && a.status === 'starting') await settle(a, other, told === true)
         if (reg) await saveRegistry(board, reg)
       }).finally(() => inFlight.delete(task.toUpperCase()))
       auto.changed()
       at(io.delayMs, false)
     }))
   }
-  /** Ends a start: the card has that launch, and shows how it goes; or it does not, and then `other`. */
-  const settle = async (a, other) => { Object.assign(a, (await auto.launchedAt(board, a.task)) >= Date.parse(a.tried) ? { status: 'started' } : other) }
+  /** Ends a start: the card has it, and shows how it goes, or its agent was `told` and has not moved yet; or neither, and
+   *  then `other`. */
+  const settle = async (a, other, told) => { Object.assign(a, (await auto.reachedAt(board, a.task)) >= Date.parse(a.tried) ? { status: told ? 'told' : 'started' } : other) }
 
-  /** Takes the next approvals, no more than the places left: `busy` are the cards whose agent holds one. */
-  async function pick(busy) {
+  /** Takes the next cards, no more than the places left: `busy` are those whose agent holds one. */
+  async function pick(agents, busy) {
     const reg = await loadRegistry(board), entry = await entryOf(board) // again: it may have been turned off or paused meanwhile
     if (!reg || entry?.by !== 'agent' || entry.hold) return []
-    const before = JSON.stringify(reg)
-    for (const a of reg.approvals) if (a.by === 'agent' && a.status === 'starting' && !inFlight.has(a.task.toUpperCase())) await settle(a, { status: 'pending' })
-    const now = JSON.parse(await fs.readFile(board, 'utf8')), ready = sift(reg, now, 'agent')
+    const before = JSON.stringify(reg), now = JSON.parse(await fs.readFile(board, 'utf8'))
+    const agentOf = (a) => agents[a.task.toUpperCase()]
+    for (const a of reg.approvals.filter((x) => x.by === 'agent' && !inFlight.has(x.task.toUpperCase()))) {
+      if (a.status === 'starting') await settle(a, { status: 'pending' }, !!a.kind && agentOf(a)?.told !== undefined)
+      if (a.status !== 'told') continue
+      // It has the message once it moves, or writes on the card. One that ended or changed terminal before never read it.
+      const { told } = agentOf(a) ?? {}, wrote = findTask(now, a.task)?.notes?.some((n) => n.by !== 'human' && Date.parse(n.at) > Date.parse(a.tried))
+      if (wrote || told === 'heard') a.status = 'started'
+      else if (told === 'lost') a.status = 'pending'
+      else busy.add(a.task.toUpperCase())
+    }
+    const ready = sift(reg, now, 'agent')
     for (const id of inFlight) busy.add(id)
-    const old = ready.filter((a) => Date.now() - Date.parse(a.at) >= entry.delayMs) // Undo is over
-    const due = old.slice(0, Math.max(0, entry.limit - busy.size))
-    for (const a of due) { Object.assign(a, { status: 'starting', tried: new Date().toISOString() }); inFlight.add(a.task.toUpperCase()) }
+    const cards = new Map()
+    for (const a of ready) if (Date.now() - Date.parse(a.at) >= entry.delayMs) cards.set(a.task, [...cards.get(a.task) ?? [], a]) // Undo is over
+    let free = Math.max(0, entry.limit - busy.size)
+    const due = []
+    for (const [task, list] of cards) {
+      const id = task.toUpperCase(), kinds = [...new Set(list.map((a) => a.kind).filter(Boolean))], c = agents[id]
+      if (kinds.length) {
+        const none = !c || ['failed', 'lost', 'removed'].includes(c.state)
+        if (none) { for (const a of list) Object.assign(a, { status: 'failed', error: c?.state === 'removed' ? 'the workspace of its agent no longer exists. Start an agent yourself' : 'its agent never started. Start one yourself' }); continue }
+        // At work, or waiting for the person: when its turn ends. One that is not there may be coming back with Orca.
+        if (busy.has(id) || (c.state !== 'done' && Date.now() - began < io.backMs)) continue
+      }
+      if (free-- <= 0) break
+      for (const a of list) Object.assign(a, { status: 'starting', tried: new Date().toISOString() })
+      inFlight.add(id)
+      due.push({ task, kinds, settings: entry })
+    }
     if (JSON.stringify(reg) !== before) {
-      try { await saveRegistry(board, reg) } catch (e) { for (const a of due) inFlight.delete(a.task.toUpperCase()); throw e }
+      try { await saveRegistry(board, reg) } catch (e) { for (const x of due) inFlight.delete(x.task.toUpperCase()); throw e }
       auto.changed()
     }
-    if (ready.length > due.length) at(io.delayMs, false) // a terminal that is closed sends no event: look again
-    return due.map((a) => ({ task: a.task, settings: entry }))
+    if (reg.approvals.some((a) => a.by === 'agent' && (a.status === 'pending' || a.status === 'told'))) at(io.delayMs, false) // a terminal that is closed sends no event: look again
+    return due
   }
 
   // Messages to a bot, one at a time. Each is on disk before Orca is asked, with the id of its request: sent again after a
   // lost answer or a restart, Orca knows it and delivers it once. When Orca clearly refuses one (a bot that is paused or gone),
   // its approvals go back to waiting and go in the next message, tried every `retryMs` and with a click.
-  let mailing = false, refusedAt = 0
-  async function mail({ hold }, force) {
-    if (hold === PAUSED) return // wake() comes with the change
-    if (hold || mailing) return at(io.delayMs, false)
+  let mailing = false, refusedAt = 0, mailTimer = null
+  const mailIn = (ms) => {
+    if (stopped) return
+    clearTimeout(mailTimer)
+    mailTimer = setTimeout(() => { mail(false).catch(() => {}) }, ms)
+    mailTimer.unref?.()
+  }
+  async function mail(force) {
+    const reader = await readerOf(board)
+    if (reader?.by !== 'bot' || reader.hold === PAUSED) return // wake() comes with the change
+    if (reader.hold || mailing) return mailIn(io.delayMs)
     mailing = true
     try {
       for (let m; (m = await serial(() => compose(force)));) {
@@ -597,28 +692,31 @@ function engine(orca, board, changed, entryOf, auto) {
         await serial(() => sentTo(m, error))
         auto.changed()
         if (error?.code === 'no_chat') await auto.noChat(board) // it was closed: a new one, at once
-        else if (error) { refusedAt = Date.now(); return at(io.retryMs, false) }
+        else if (error) { refusedAt = Date.now(); return mailIn(io.retryMs) }
       }
     } finally { mailing = false }
   }
   /** The next message to send: one whose outcome is not known, as it was, else a new one with what is due. */
   async function compose(force) {
-    const reg = await loadRegistry(board), entry = await entryOf(board)
+    const reg = await loadRegistry(board), entry = await readerOf(board)
     if (!reg || entry?.by !== 'bot' || entry.hold) return null
     const rest = refusedAt + io.retryMs - Date.now()
-    if (rest > 0 && !force) { at(rest, false); return null }
+    if (rest > 0 && !force) { mailIn(rest); return null }
     const before = JSON.stringify(reg), messages = (reg.messages ??= [])
     let next = null
     for (const m of messages.filter((x) => isOut(x) && x.status !== 'sent')) {
       if (await exists(claimOf(board, m.id))) { m.status = 'sent'; delete m.error } else next ??= m
     }
     if (!next) {
-      const ready = sift(reg, JSON.parse(await fs.readFile(board, 'utf8')), 'bot'), due = ready.filter((a) => Date.now() - Date.parse(a.at) >= entry.delayMs) // Undo is over
-      if (due.length) {
-        next = { id: randomUUID(), request: randomUUID(), bot: entry.bot, chat: entry.chat, tasks: [...new Set(due.map((a) => a.task))], at: new Date().toISOString(), status: 'sending' }
-        for (const a of due) { Object.assign(a, { status: 'noticed', notice: next.id }); delete a.error }
+      const ready = sift(reg, JSON.parse(await fs.readFile(board, 'utf8')), 'bot')
+      const wait = Math.max(0, ...ready.map((a) => Date.parse(a.at) + entry.delayMs - Date.now())) // all that is done in a row goes together, once Undo is over
+      if (wait) mailIn(wait)
+      else if (ready.length) {
+        next = { id: randomUUID(), request: randomUUID(), bot: entry.bot, chat: entry.chat, tasks: [...new Set(ready.map((a) => a.task))], at: new Date().toISOString(), status: 'sending',
+          did: Object.fromEntries(Object.entries(DID).map(([k, kind]) => [k, [...new Set(ready.filter((a) => a.kind === kind).map((a) => a.task))]]).filter(([, list]) => list.length)) }
+        for (const a of ready) { Object.assign(a, { status: 'noticed', notice: next.id }); delete a.error }
         messages.push(next)
-      } else if (ready.length) at(io.delayMs, false)
+      }
     }
     if (JSON.stringify(reg) !== before) await saveRegistry(board, reg)
     return next
@@ -657,7 +755,7 @@ function engine(orca, board, changed, entryOf, auto) {
   } catch (e) { poll(e) }
   return Object.assign(self, {
     saved: (text) => saved(text).catch(() => {}),
-    record: (ids, text, editor, entry) => record(ids, text, editor, entry).catch((e) => { orca.log(`approval not recorded: ${e.message}`); warn(`Kanvas: an approval could not be recorded (${e.message}); tell your agent by hand`) }),
+    record: (items, text, editor, entry) => record(items, text, editor, entry).catch((e) => { orca.log(`approval not recorded: ${e.message}`); warn(`Kanvas: an approval could not be recorded (${e.message}); tell your agent by hand`) }),
     withdraw: (id) => serial(async () => {
       const claimed = await withdraw(board, id), reg = await loadRegistry(board)
       if (reg) warnFor(reg)
@@ -669,7 +767,7 @@ function engine(orca, board, changed, entryOf, auto) {
       // A message that may have arrived and is not claimed: it is no longer one, so a claim of it does nothing.
       for (const m of (reg.messages ?? []).filter((x) => isOut(x) && x.status !== 'sent')) if (!(await exists(claimOf(board, m.id)))) release(reg, m, null)
       refusedAt = 0
-      for (const a of reg.approvals.filter((x) => x.by && (open(x) || x.status === 'failed'))) {
+      for (const a of reg.approvals.filter((x) => x.by && (open(x) || x.status === 'failed' || x.status === 'told'))) {
         delete a.error
         if (keep && a.by === 'bot' && open(a)) continue
         Object.assign(a, { status: 'dropped', reason: 'who works on the board changed' })
@@ -683,6 +781,7 @@ function engine(orca, board, changed, entryOf, auto) {
     stop: () => {
       stopped = true
       clearTimeout(timer)
+      clearTimeout(mailTimer)
       watcher?.close()
       if (polling) io.unwatchFile(board, polling)
     },

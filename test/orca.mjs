@@ -30,7 +30,7 @@ export function setup() {
   const sock = path.join(bin, 'sock')
   writeFileSync(path.join(bin, 'ask.cjs'), `let said = ''; const s = require('node:net').connect(${JSON.stringify(sock)}); s.end(JSON.stringify(process.argv.slice(2)))
 s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said); process.exitCode = said.includes('"ok":true') ? 0 : 1 })`)
-  writeFileSync(cli, `#!/bin/sh\n[ "$1" = repo ] && exec cat "${bin}/repo"\ncase "$1" in worktree|orchestration|bot) exec "${process.execPath}" "${bin}/ask.cjs" "$@";; esac\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
+  writeFileSync(cli, `#!/bin/sh\n[ "$1" = repo ] && exec cat "${bin}/repo"\ncase "$1" in worktree|orchestration|bot|automations) exec "${process.execPath}" "${bin}/ask.cjs" "$@";; esac\n[ "$1 $2" = "agent launch" ] && exec "${process.execPath}" "${bin}/ask.cjs" "$@"\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
   chmodSync(cli, 0o755)
   writeFileSync(path.join(bin, 'repo'), '{"ok":true,"result":{"repo":{"id":"p-app"}}}')
   process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
@@ -61,6 +61,8 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     mail: [], receipts: {}, sends: 0, lose: 0, down: null,
     bot(args, of) {
       const ok = (result) => ({ ok: true, result }), no = (code, message) => ({ ok: false, error: { code, message } })
+      if (args[0] === 'automations') return ok({ automation: { id: of('id'), ...(orca.botOfAutomation ? { bot: { botId: orca.botOfAutomation } } : {}) } })
+      if (args[0] === 'orchestration' && !of('to').startsWith('bot:')) return orca.tell(args, of, ok, no)
       if (args[0] === 'bot' && args[1] === 'list') return ok({ bots: orca.bots, unreachable: [] })
       const bot = orca.bots.find((b) => b.id === (of('bot') ?? of('to').slice(4)))
       if (!bot) return no('bot_not_found', 'No bot')
@@ -76,6 +78,29 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
       orca.mail.push({ bot: bot.id, chat, type: of('type'), from: of('from'), subject: of('subject'), body: of('body'), claim: / claim (\S+) /.exec(of('body'))?.[1] })
       return (orca.receipts[request] = { said, answer: ok({ message: { id: `msg_${orca.mail.length}`, to_handle: `orca_session_id:${chat}` } }) }).answer
     },
+    /** Mail for an agent in a terminal, as Orca was seen to do it: one that ended its turn reads it by itself, one at work
+     *  when that turn ends, and with no agent there Orca writes nothing in the shell, keeps it and warns. */
+    told: [], deaf: false,
+    tell(args, of, ok, no) {
+      orca.sends++
+      const request = of('retry-request'), said = JSON.stringify(args), to = of('to')
+      if (orca.receipts[request]) return orca.receipts[request].said === said ? orca.receipts[request].answer : no('request_mismatch', 'Another message')
+      const w = Object.keys(orca.terminals).find((id) => orca.terminals[id].some((x) => x.id === to))
+      if (!w) return no('terminal_not_found', `No terminal ${to}`)
+      const a = orca.agents[w].find((x) => x.terminalId === to)
+      orca.told.push({ to, subject: of('subject'), body: of('body'), state: a?.state ?? 'shell' })
+      if (a?.state === 'done' && !orca.deaf) Object.assign(a, { state: 'working', stateStartedAt: Date.now() + 1 })
+      return (orca.receipts[request] = { said, answer: ok({ message: { id: `msg_t${orca.told.length}` }, warnings: a ? [] : [`Queued. Orca can't notify the agent in ${to} right now with the evidence it has`] }) }).answer
+    },
+    /** A new agent in a workspace that is there. */
+    async launch({ workspaceId, agent, prompt }) {
+      const n = ++orca.n, w = orca.workspaces.find((x) => x.id === workspaceId)
+      orca.again.push({ workspaceId, agent, prompt })
+      orca.terminals[w.id].push({ id: `term_${n}` })
+      orca.agents[w.id].push({ terminalId: `term_${n}`, title: null, agent, state: 'working', stateStartedAt: Date.now() })
+      return { terminalId: `term_${n}` }
+    },
+    again: [],
     /** What workspace.create does, up to starting the agent; tests put another one in its place. */
     async create(p) { return orca.made(p, true) },
     async made(p, withAgent) {
@@ -111,6 +136,11 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     let said = ''
     for await (const d of s) said += d
     const args = JSON.parse(said), of = (flag) => args.find((a) => a.startsWith(`--${flag}=`))?.slice(flag.length + 3)
+    if (args[0] === 'agent') {
+      orca.cliCalls.push(args)
+      const { terminalId } = await orca.launch({ workspaceId: orca.workspaces.find((w) => `path:${w.path}` === of('worktree')).id, agent: of('agent'), prompt: of('prompt') })
+      return s.end(JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: terminalId } } }))
+    }
     if (args[0] !== 'worktree') {
       const out = orca.bot(args, of)
       if (args[0] === 'orchestration' && out.ok && orca.lose && orca.lose--) return s.end('')
@@ -129,7 +159,7 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
       'workspace.readContext': null, 'workspace.open': { opened: true }, 'editor.open': { opened: true }, 'statusBar.update': { ok: true }, 'terminal.focus': { focused: true },
       'agents.list': ({ workspaceId }) => ({ agents: structuredClone(known(orca.agents, workspaceId)) }),
       'terminal.list': ({ workspaceId }) => ({ terminals: structuredClone(known(orca.terminals, workspaceId)), truncated: false }),
-      'workspace.create': (p) => orca.create(p),
+      'workspace.create': (p) => orca.create(p), 'agent.launch': (p) => orca.launch(p),
       'storage.get': ({ key }) => ({ value: structuredClone(orca.storage[key] ?? null) }),
       'storage.set': ({ key, value }) => { orca.storage[key] = structuredClone(value); return { ok: true } },
       'storage.keys': () => ({ keys: Object.keys(orca.storage) }),
@@ -148,6 +178,11 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     assert.equal(status, 200)
   }
   const approve = (...ids) => save((task) => { for (const id of ids) task(id).state = 'todo' }, { approve: ids })
+  /** What a person writes on a card in the page: a note (a reply, if it was asking), or a card sent back from Review. */
+  const note = (id, text = 'Yes') => save((task) => { task(id).notes.push({ at: new Date().toISOString(), by: 'human', text }) }, { wrote: [id] })
+  const sendBack = (id) => save((task) => { Object.assign(task(id), { state: 'todo' }); task(id).notes.push({ at: new Date().toISOString(), by: 'human', text: 'Sent back: no' }) }, { wrote: [id] })
+  /** An agent, with the CLI. */
+  const asks = (id) => edit((b, task) => { Object.assign(task(id), { state: 'doing' }); task(id).notes.push({ at: new Date().toISOString(), by: 'claude', text: 'Question: which one?' }) })
   /** Who works on the board, as the Kanvas panel says it. */
   const who = (settings) => orca.worker.request('auto.set', { board: 'folder:board', ...settings }, { panel: 'boards' })
   const creates = () => live.flatMap((w) => w.host.callsOf('workspace.create'))
@@ -158,7 +193,7 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     delete process.env.KANVAS_FOR_ORCA_HOME
     for (const d of dirs) rmSync(d, { recursive: true, force: true })
   }
-  return { home, dir, app, bin, file, read, edit, orca, mount, ask, start, save, approve, who, creates, cleanup }
+  return { home, dir, app, bin, file, read, edit, orca, mount, ask, start, save, approve, note, sendBack, asks, who, creates, cleanup }
 }
 /** A test on its own setup, with a worker running. */
 export const on = (name, fn, options = {}) => test(name, { timeout: 60000, ...options }, async () => {
@@ -167,9 +202,9 @@ export const on = (name, fn, options = {}) => test(name, { timeout: 60000, ...op
 })
 /** The same where an approval waits `delay` ms and a refused message `retry` ms, with `cards` proposed MP-11, MP-12… that wait
  *  for nothing. */
-export const cardsOn = (name, fn, { delay = 150, cards = 0, retry = 60000 } = {}) => on(name, async (t) => {
+export const cardsOn = (name, fn, { delay = 150, cards = 0, retry = 60000, back = 0 } = {}) => on(name, async (t) => {
   const was = { ...io }
-  Object.assign(io, { delayMs: delay, retryMs: retry })
+  Object.assign(io, { delayMs: delay, retryMs: retry, backMs: back })
   t.ids = Array.from({ length: cards }, (_, i) => `MP-${11 + i}`)
   t.registry = registryOf(t.file)
   if (cards) t.edit((b) => b.tasks.push(...t.ids.map((id) => ({ id, title: id, state: 'proposed', group: 'MP', deps: [], at: '2026-01-01T00:00:00Z', by: 'agent', desc: '', notes: [] }))))

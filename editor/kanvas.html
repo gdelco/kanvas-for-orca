@@ -2110,7 +2110,7 @@ function serverStore() {
         fn(draft);
         const r = await ask({
           method: "PUT",
-          headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}, fn.orcaKanvasApprove ? { "X-Kanvas-Approve": fn.orcaKanvasApprove.join(" ") } : {}),
+          headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}, fn.orcaKanvasApprove ? { "X-Kanvas-Approve": fn.orcaKanvasApprove.join(" ") } : {}, fn.orcaKanvasWrote ? { "X-Kanvas-Wrote": fn.orcaKanvasWrote } : {}),
           body: serialize(draft),
         }, false);
         const text = await r.text();
@@ -4034,11 +4034,12 @@ function fillPanel(panel, t) {
     try {
       const v = (await images.upload()).trim();
       let failed = false;
-      const queued = await commit(ops.note(t.id, v), { onFail: () => { failed = true; } });
+      const reply = openQuestion(t), queued = await commit(orcaKanvasWrote(t.id, ops.note(t.id, v)), { onFail: () => { failed = true; } });
       await saveQueue;
       if (queued && !failed) {
         images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);
         noteBox.blur();
+        if (reply) orcaKanvasReplied(t);
       }
     } catch (e) { toast(`Cannot add note: ${e.message}`, "error"); }
     finally {
@@ -4298,9 +4299,9 @@ async function sendBack(t, text = "") {
 // saved, so the human goes through the Review column one task after another. Undoing it comes back to the task.
 async function review(t, state, note = "", onFail = null) {
   const flow = ui.view === "board" && same(ui.selected, t.id), before = edits.undo[edits.undo.length - 1];
-  const said = document.createTextNode(moveWords(t.state, state)[0].replace("%", t.id));
+  const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words) : words);
   let failed = false;
-  const ok = await undoable(ops.state(t.id, seenOf(t), state, note), said, { onFail: (e) => { failed = true; if (onFail) onFail(e); } });
+  const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, said, { onFail: (e) => { failed = true; if (onFail) onFail(e); } });
   const entry = edits.undo[edits.undo.length - 1];
   if (!ok || !flow) return ok;
   await saveQueue;
@@ -4335,7 +4336,7 @@ async function askChanges(t, text = "") {
   ], { ok: "Ask for changes" });
   if (!data) return;
   const request = data.get("text").trim();
-  undoable(ops.note(t.id, `${CHANGES} ${request}`), `Asked for changes to ${t.id}`, { onFail: () => askChanges(t, request) });
+  undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), orcaKanvasAsked(t, `Asked for changes to ${t.id}`), { onFail: () => askChanges(t, request) });
 }
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;

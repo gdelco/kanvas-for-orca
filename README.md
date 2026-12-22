@@ -36,9 +36,9 @@ that agents use to propose, start, note and finish work. This plugin opens that 
   the prompt in a dialog, and confirm: Orca makes a workspace there and starts the agent, which works on this card even
   when the board is in another project. See [docs/agents.md](docs/agents.md#start-an-agent-from-a-card).
 - **Who works on this board**, one choice per board in the **Kanvas** panel. **Nobody**, unless you choose otherwise:
-  approving a card only approves it. With **A bot**, one of your Orca bots is told what you approve, and starts its own
-  agents. With **An agent for each card**, your approval in the editor starts an agent on that card, a few at once, and the
-  rest wait for their turn. See
+  approving a card only approves it. With **A bot**, one of your Orca bots is told what you approve, reply, send back or
+  write, and starts its own agents. With **An agent for each card**, your approval in the editor starts an agent on that card, a
+  few at once, and it goes on when you reply to it or send the card back. See
   [docs/agents.md](docs/agents.md#2-who-works-on-a-board-nobody-by-default).
 - **The card shows its agent and its pull request**: whether the agent you started from it is working, waiting for you
   or finished, with a click to its terminal; and a link for each pull or merge request in its notes or description.
@@ -114,17 +114,19 @@ below. It asks Orca for:
 - **workspace:read**, to list your projects and find the folders and boards in them;
 - **workspace:write**, to open a project and its board tab when you choose a board, and to go to an agent's terminal;
 - **workspace:create** and **agent:launch**, to create the workspace and start the agent that you confirm in **Start
-  agent…**, or that your approval starts on a board where you chose an agent for each card;
+  agent…**, or that your approval starts on a board where you chose an agent for each card, and there to start another one in the
+  same workspace when you answer and the first has ended;
 - **agent:read**, to show on a card how the agent started from it is;
 - **storage:own**, to remember which agent each card has on this computer, the last agent, model and effort you chose,
   and who works on each board.
 
 Orca describes these capabilities by everything they allow (for example, renaming workspaces or focusing terminals);
 the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open`,
-`statusBar.update`, `workspace.create`, `agents.list`, `terminal.list`, `terminal.focus` and its own storage. It calls
+`statusBar.update`, `workspace.create`, `agent.launch`, `agents.list`, `terminal.list`, `terminal.focus` and its own storage. It calls
 `workspace.create`, or the command of Orca's CLI that does the same on a chosen model (below), only when you press **Start
 agent** in the dialog or, on a board where you chose an agent for each card in the **Kanvas** panel, when you approve a card
-in the editor. A card moved by YOLO, the Kanvas CLI, an agent or a change of the file never does, and nothing written in a
+in the editor. `agent.launch` is only for that kind of board, when you reply on a card or send it back and its agent has ended.
+A card moved by YOLO, the Kanvas CLI, an agent or a change of the file never does, and nothing written in a
 repository, a board or a card can turn that on or change its agent, model or limit. It asks only about the workspaces of agents started from a card, never reads what is in a terminal, and
 hears of an agent's status changes through one event, `agent.status.changed`.
 
@@ -159,9 +161,13 @@ agents' own tools among them may ask their provider over the network. The `orca`
   --repo=id:<project> --json`, when an agent starts on a card: they only read which branch the new one can start from;
 - `orca bot list --json` and `orca bot chats --bot=<id> --json`, when you choose **A bot** in the panel, to list your bots and the
   chats of the one you chose;
-- `orca orchestration send --to=bot:<id> …`, only on a board where you chose a bot, to tell it what you approved
-  ([what it says](docs/agents.md#a-bot)). The message has the path of the board and the ids of the cards, nothing written in
-  them;
+- `orca orchestration send --to=bot:<id> …`, only on a board where you chose a bot, to tell it what you did there
+  ([what it says](docs/agents.md#a-bot)); and `orca orchestration send --to=<terminal> …`, only on a board where you chose an
+  agent for each card, to tell the agent started on a card that you replied or sent the card back. Both messages have the path of
+  the board and the ids of the cards, nothing written in them;
+- `orca agent launch`, instead of `agent.launch`, when that agent was started on a chosen model;
+- `orca automations show --id=<your automation> --json`, when the panel opens on a board of your `approvals.json`, for the name of
+  its bot;
 - `orca automations run --id <your automation> --json`, only when you configure agent approvals, to start the automation
   you named.
 

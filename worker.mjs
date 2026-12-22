@@ -9,8 +9,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { agents } from './agents.mjs'
 import { auto } from './auto.mjs'
-import { approvals, approvedBy, holdsPlace, writeAtomic } from './approvals.mjs'
-import { listChats } from './bots.mjs'
+import { approvals, approvedBy, holdsPlace, isAsking, writeAtomic, wroteOn } from './approvals.mjs'
+import { botOf, listChats } from './bots.mjs'
 import { modelLists, stopTools } from './models.mjs'
 
 export const BOARD = 'kanvas.json'
@@ -64,10 +64,7 @@ export function structuralErrors(board) {
  *  review. ui.test.mjs checks both give the same on the sample board. */
 export function waiting(board) {
   const tasks = Array.isArray(board?.tasks) ? board.tasks.filter((t) => t && typeof t === 'object') : []
-  const asks = tasks.filter((t) => {
-    const last = (t.state || 'todo') === 'doing' && Array.isArray(t.notes) ? t.notes.filter((n) => n && typeof n === 'object').at(-1) : null
-    return !!last && last.by !== 'human' && String(last.text || '').startsWith('Question:')
-  }).length
+  const asks = tasks.filter(isAsking).length
   return { asks, reviews: tasks.filter((t) => t.state === 'review').length }
 }
 
@@ -145,8 +142,8 @@ export async function readBoard(board, ifNoneMatch) {
 /** PUT api/board: replaces the board only if it is still the version the page read (If-Match), else 409 with
  *  the current one, which the page replays its change on. The text is the page's serialize(), kanvas.py's format.
  *  `approve` are the tasks an explicit Approve of the page names; `approved` says which of them this very write
- *  moved from Proposed (on disk) to To do. */
-export async function writeBoard(board, ifMatch, text, approve = []) {
+ *  moved from Proposed (on disk) to To do. `wrote` are those where a person wrote a note, and what each note is. */
+export async function writeBoard(board, ifMatch, text, approve = [], wrote = []) {
   if (!ifMatch) return { status: 428, error: 'Expected If-Match with the ETag of the board this changes; load the board first' }
   let parsed
   try { parsed = JSON.parse(text) } catch (e) { return { status: 400, error: `Not valid JSON: ${e.message}` } }
@@ -162,7 +159,7 @@ export async function writeBoard(board, ifMatch, text, approve = []) {
       const tag = etagOf(current)
       if (ifMatch !== tag) return { status: 409, etag: tag, text: current.toString('utf8') }
       if (!data.equals(current)) await writeAtomic(board, data)
-      return { status: 200, etag: etagOf(data), text, approved: approvedBy(current, parsed, approve) }
+      return { status: 200, etag: etagOf(data), text, approved: approvedBy(current, parsed, approve), wrote: wroteOn(current, parsed, wrote) }
     })
   } catch (e) {
     if (e.code === 'ENOENT') return { status: 503, error: NO_BOARD }
@@ -452,11 +449,12 @@ export default function activate(orca) {
     const text = input?.upload ? taken(input, panel).toString('utf8') : input?.text
     if (typeof text !== 'string') throw fail('invalid_params', 'Expected the board text')
     const board = await boardOf(input)
-    const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
+    const named = (list) => (Array.isArray(list) ? list.slice(0, 200) : [])
+    const { approved: ids, wrote, ...reply } = await writeBoard(board, input.ifMatch ?? null, text, named(input.approve), named(input.wrote))
     if (reply.status === 200) {
       // A card whose agent was started from the board is not announced to an automation too.
       const has = ids.length ? await started.state(board).catch(() => ({})) : {}
-      await approved.saved(board, text, ids.filter((id) => !has[id.toUpperCase()]?.live), panel.id)
+      await approved.saved(board, text, ids.filter((id) => !has[id.toUpperCase()]?.live), wrote, panel.id)
       tick()
     }
     return reply
@@ -562,17 +560,18 @@ export default function activate(orca) {
     const [{ settings, automation, hold }, { auto: _, ...cards }, board] = await Promise.all([approved.now(file), autos.cards(file), readable(file)])
     // What happens now, and what could not start while its card still waits for an agent.
     const todo = new Set(board?.tasks.filter((t) => t.state === 'todo').map((t) => t.id.toUpperCase()))
-    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c.state) || ['queued', 'unsent'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
-    return { board: b.id, title: b.label, detail: b.detail, automation, settings, hold, cards: rows.map(([id, { state, agent, why, error }]) => ({ id, state, agent, why: why ?? error ?? null })) }
+    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c) || c.how || ['queued', 'unsent'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
+    return { board: b.id, title: b.label, detail: b.detail, automation: !!automation, settings, hold, cards: rows.map(([id, { state, agent, why, how, error }]) => ({ id, state, agent, why: why ?? how ?? error ?? null })) }
   })))
   orca.panels.handle('auto.choices', async (input) => {
     const o = await started.choices((await chosenBoard(input)).id)
     return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
   })
-  // The bots of the person, and with a `bot` also its chats.
+  // The bots of the person, with a `bot` also its chats, and the bot of the automation of a `board` in approvals.json.
   orca.panels.handle('auto.bots', async (input) => {
     const bots = await autos.bots(), bot = bots.find((b) => b.id === input?.bot)
-    return { bots, chats: bot ? await listChats(bot.id) : [] }
+    const automation = input?.board ? (await approved.now((await chosenBoard(input)).file)).automation : null
+    return { bots, chats: bot ? await listChats(bot.id) : [], automation: automation && await botOf(automation).catch(() => null) }
   })
   orca.panels.handle('auto.set', async (input, { panel }) => {
     if (panel.contributionId !== 'boards') throw fail('not_permitted', 'Only the Kanvas panel changes this')

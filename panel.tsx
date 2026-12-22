@@ -13,7 +13,7 @@ type Approvals = { state: 'off' | 'on' | 'paused' | 'invalid'; config: string; e
 type Settings = { who: 'nobody' | 'bot' | 'agent'; paused: boolean; bot: { id: string; name: string } | null; chat: string | null; project: string | null; agent: string | null; model: string; effort: string; limit: number }
 type Crew = { board: string; title: string; detail: string; automation: boolean; settings: Settings; hold: string | null; cards: { id: string; state: string; agent: string | null; why: string | null }[] }
 type Choices = { projects: { id: string; name: string }[]; project: string | null; agents: { id: string; name: string }[]; agent: string | null; why: string | null; models: Record<string, unknown> }
-type Bots = { bots: { id: string; name: string; paused: boolean }[]; chats: { id: string; title: string }[]; of: string | null }
+type Bots = { bots: { id: string; name: string; paused: boolean }[]; chats: { id: string; title: string }[]; automation: { id: string; name: string } | null; of: string }
 type Models = { models: { id: string; name: string; efforts: string[]; aka: string[] }[]; default: string | null; error?: string }
 
 const boards = atom<Board[] | null>(null)
@@ -82,15 +82,15 @@ async function crew(): Promise<void> {
     set(crews, (await plugin.request('auto.boards', {})) as unknown as Crew[])
     const s = chosenCrew()?.settings
     if (s?.who === 'agent') await choose()
-    if (s?.who === 'bot') await listBots(s.bot?.id ?? null)
+    if (s?.who === 'bot' || chosenCrew()?.automation) await listBots(s?.who === 'bot' ? s.bot?.id ?? null : null)
   } catch (e) { set(crewProblem, message(e)) }
 }
 
 /** The person's bots, with the chats of the one chosen. Asked to Orca again only for another one, or to `again`. */
 async function listBots(bot: string | null, again = false): Promise<void> {
-  if (!again && read(bots)?.of === bot) return
-  const { bots: list, chats } = (await plugin.request('auto.bots', { bot })) as unknown as Omit<Bots, 'of'>
-  set(bots, { bots: list, chats, of: bot })
+  const c = chosenCrew(), of = `${c?.board} ${bot}`
+  if (!c || (!again && read(bots)?.of === of)) return
+  set(bots, { ...((await plugin.request('auto.bots', { bot, board: c.board })) as unknown as Omit<Bots, 'of'>), of })
 }
 
 /** The answer to "Who works on this board". A bot is not chosen until the person says which. */
@@ -178,6 +178,22 @@ function BotOfBoard({ settings: s }: { settings: Settings }) {
   )
 }
 
+/** A board that approvals.json gives to an automation, which only knows approvals: a bot can hear of the rest. */
+function WithAutomation({ settings: s }: { settings: Settings }) {
+  const bot = read(bots)?.automation
+  return (
+    <Stack gap="sm">
+      <Text muted size="xs">{`Approving here starts the Orca automation${bot ? ` of ${bot.name}` : ''} that approvals.json names for this board. To choose somebody here instead, take the board out of that file.`}</Text>
+      {s.who === 'bot' || read(picking) ? null : (
+        <Stack gap="xs">
+          <Text muted size="xs">{`That automation does not hear of your replies, cards you send back or notes. ${bot ? bot.name : 'One of your bots'} can get them as messages, in one chat of this board. The automation, its prompt and approvals.json stay as they are.`}</Text>
+          <Row><Button size="sm" variant="outline" onPress={() => (bot ? change({ who: 'bot', bot }) : pickWho('bot'))}>{bot ? `Tell ${bot.name} those too` : 'Tell a bot those too'}</Button></Row>
+        </Stack>
+      )}
+    </Stack>
+  )
+}
+
 function WhoWorks() {
   const all = read(crews), c = chosenCrew()
   if (!c) return null
@@ -187,22 +203,25 @@ function WhoWorks() {
       <Text weight="medium">Who works on this board</Text>
       {all.length > 1 ? <Select label="Board" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => { set(crewBoard, v); set(other, null); set(picking, false); void crew() }} /> : null}
       {read(crewProblem) ? <Text tone="danger" size="sm">{read(crewProblem)}</Text> : null}
-      {c.automation ? <Text muted size="xs">Approving here starts the Orca automation that approvals.json names for this board. To choose somebody here instead, take the board out of that file.</Text> : (
+      {c.automation ? <WithAutomation settings={s} /> : (
         <RadioGroup label="Who works on this board" labelHidden value={read(picking) ? 'bot' : s.who} onChange={(v) => pickWho(v as Settings['who'])} options={[
           { value: 'nobody', label: 'Nobody', description: 'Approving only approves. Start agent… is always there.' },
-          { value: 'bot', label: 'A bot', description: 'One of your Orca bots is told what you approve here. It decides, and starts its own agents.' },
-          { value: 'agent', label: 'An agent for each card', description: 'It starts when you approve the card here, and the cards it waits for are done.' },
+          { value: 'bot', label: 'A bot', description: 'One of your Orca bots is told what you approve, reply, send back or write here. It decides, and starts its own agents.' },
+          { value: 'agent', label: 'An agent for each card', description: 'It starts when you approve the card here, and the cards it waits for are done. It goes on when you reply to it or send the card back.' },
         ]} />
       )}
-      {!c.automation && read(picking) ? <BotOfBoard settings={s} /> : null}
-      {c.automation || s.who === 'nobody' || read(picking) ? null : (
+      {read(picking) ? <BotOfBoard settings={s} /> : null}
+      {s.who === 'nobody' || read(picking) ? null : (
         <Stack gap="sm">
           {s.who === 'bot' ? <BotOfBoard settings={s} /> : <AgentPerCard settings={s} />}
           {c.hold ? <Text tone="warning" size="xs">{`${s.who === 'bot' ? 'Nothing is sent' : 'Nothing starts'} now: ${c.hold}.`}</Text> : null}
-          <Row><Button size="sm" variant="outline" onPress={() => change({ paused: !s.paused })}>{s.paused ? 'Resume' : 'Pause'}</Button></Row>
+          <Row gap="xs">
+            <Button size="sm" variant="outline" onPress={() => change({ paused: !s.paused })}>{s.paused ? 'Resume' : 'Pause'}</Button>
+            {c.automation ? <Button size="sm" variant="ghost" onPress={() => change({ who: 'nobody' })}>Stop telling</Button> : null}
+          </Row>
           <Text muted size="xs">{s.who === 'bot'
             ? `Only what you do in the editor counts, from now on. If you pause, it waits here. If you choose somebody else, what ${s.bot?.name} already has goes on, and what waits is not sent; with another bot, what waits goes to that one.`
-            : 'Only an Approve in the editor counts, from now on. If you pause, agents already working go on and the cards approved wait here. If you choose somebody else, agents already working go on too, and the cards that wait stay in To do with nobody.'}</Text>
+            : 'Only what you do in the editor counts, from now on. If you pause, agents already working go on and the rest waits here. If you choose somebody else, agents already working go on too, and the cards that wait stay in To do with nobody.'}</Text>
         </Stack>
       )}
       {c.cards.length ? <List label="Agents on this board">{c.cards.map((x) => <ListItem key={x.id} title={`${x.id} · ${WORDS[x.state] ?? x.state}`} description={[x.agent, x.why].filter(Boolean).join(': ')} />)}</List> : null}

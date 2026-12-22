@@ -1416,6 +1416,9 @@ function crewTools(t, state) {
     stop: () => clearInterval(relay),
     toast: (text) => t.until(`document.querySelector('#toasts').textContent.includes(${JSON.stringify(text)})`, text),
     chip: (id, word) => t.until(`document.querySelector('.card[data-id="${id}"] .orca-chip')?.textContent === '${word}'`, `${id} ${word}`),
+    /** Opens a card's panel, and writes a note in it. */
+    open: (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`).then(() => t.until(`document.querySelector('#panel').textContent.includes('${id}') && document.querySelector('#panel .note-form textarea')`, id)),
+    note: (text) => t.evaluate(`{ const x = document.querySelector('#panel .note-form textarea'); x.focus(); x.value = ${JSON.stringify(text)}; x.dispatchEvent(new Event('input')); [...document.querySelectorAll('#panel .note-form button')].find((b) => b.textContent === 'Add note').click() }`),
     approve: (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`).then(() => t.until(`document.querySelector('#panel .p-id, #panel').textContent.includes('${id}') && [...document.querySelectorAll('#panel .now-actions button')].some((x) => x.textContent === 'Approve')`, id))
       .then(() => t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)),
     /** One capture in light and dark, wide and narrow; then wide again (a narrow page does not draw the graph under a panel). */
@@ -1458,7 +1461,25 @@ test('A bot on the board: Approve says it is told, and the card says when it is 
     assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"] .orca-chip').title`), 'Marta is not told yet: Marta is paused in Orca. It is tried every minute')
     if (shots) await page.shots(b, 'bot-not-sent')
     says({ ok: true, result: { message: { id: 'msg_1', to_handle: 'orca_session_id:c-1' } } })
-    await t.until(`document.querySelector('.card[data-id="AP-03"] .orca-chip')?.textContent !== 'Not sent'`, 'sent')
+    await t.until(`!document.querySelector('.card[data-id="LN-03"] .orca-chip')`, 'sent')
+
+    // What the person writes on a card, with the page's own buttons.
+    agent(dir, (x) => { x.tasks.find((k) => k.id === 'AP-04').state = 'review'; Object.assign(x.tasks.find((k) => k.id === 'MP-03'), { state: 'doing', notes: [{ at: '2026-01-01T00:00:00Z', by: 'claude', text: 'Question: which map?' }] }) })
+    await t.until(`document.querySelector('.card[data-id="AP-04"].s-review')`, 'to review')
+    await page.open('MP-03')
+    await page.note('This one')
+    await page.toast('Replied to MP-03. Marta is told in a few seconds.')
+    await page.chip('MP-03', 'Queued')
+    await page.open('AP-04')
+    await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Send back').click()`)
+    await t.until(`document.querySelector('dialog[open] textarea')`, 'what to change')
+    await t.evaluate(`document.querySelector('dialog[open] textarea').value = 'Not yet'; document.querySelector('dialog[open] button[value=ok]').click()`)
+    await page.toast('Sent AP-04 back. Marta is told in a few seconds')
+    await page.open('MP-02')
+    await page.note('By the way')
+    await page.chip('MP-02', 'Queued')
+    const wrote = () => JSON.parse(readFileSync(registryOf(path.join(dir, 'kanvas.json')), 'utf8')).approvals.filter((a) => a.kind).map((a) => [a.task, a.kind])
+    assert.deepEqual(wrote(), [['MP-03', 'reply'], ['AP-04', 'back'], ['MP-02', 'note']])
     assert.deepEqual([state.problems, state.refused], [[], []])
     await state.worker.deactivate()
   } finally {
@@ -1522,6 +1543,17 @@ test('An agent for each card: Approve says what starts and what waits, its Undo 
     await sleep(1800)
     assert.equal(started.length, 2)
     assert.equal(await t.evaluate(`document.querySelector('.card[data-id="MP-13"] .orca-chip').title`), 'claude starts here by itself: it waits for a place: 2 at once')
+    // A reply reaches the card's own agent; where none was started from here, the page says so.
+    agent(dir, (x) => { for (const id of ['MP-11', 'MP-03']) Object.assign(x.tasks.find((k) => k.id === id), { state: 'doing', notes: [{ at: '2026-01-01T00:00:00Z', by: 'claude', text: 'Question: which map?' }] }) })
+    await page.open('MP-11')
+    await t.until(`document.querySelector('#panel').textContent.includes('which map?')`, 'the question')
+    await page.note('This one')
+    await toast('Replied to MP-11. Its agent goes on with it when its turn ends.')
+    await t.until(`document.querySelector('#panel .orca-links').textContent.includes('is working. It goes on with what you wrote when its turn ends')`, 'the panel says it')
+    if (shots) await page.shots(b, 'agent-per-card-reply')
+    await page.open('MP-03')
+    await page.note('Any')
+    await toast('Replied to MP-03. Nobody is told: no agent was started here on this card.')
     if (shots) await page.shots(b, 'agent-per-card')
     assert.deepEqual([state.problems, state.refused], [[], []])
     await state.worker.deactivate()
