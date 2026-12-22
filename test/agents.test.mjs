@@ -247,9 +247,41 @@ on('the launch was cut short by a restart: the card finds its workspace by name,
   assert.equal((await t.start({ task: 'BT-02' })).error, null)
 })
 
+on('the workspace is there and its agent not yet, while Orca runs the project\'s setup: still starting, no second agent', async (t) => {
+  const state = async () => (await t.ask('agent.state'))['AP-04']
+  const comes = () => { const w = t.orca.workspaces.at(-1); t.orca.terminals[w.id] = [{ id: 'term_late' }]; t.orca.agents[w.id] = [{ terminalId: 'term_late', title: null, agent: 'claude', state: 'working', stateStartedAt: 1 }] }
+  const link = () => Object.values(t.orca.storage).find((v) => v.cards).cards['AP-04']
+  // The worker restarted meanwhile: its storage is as it was when it asked Orca.
+  let then
+  t.orca.create = (p) => { then = structuredClone(t.orca.storage); return t.orca.made(p, false) }
+  await t.start()
+  t.orca.storage = then
+  await t.mount()
+  assert.deepEqual([(await state()).state, (await state()).live], ['starting', true])
+  await assert.rejects(t.start(), /already has an agent/)
+  comes()
+  assert.equal((await state()).state, 'working')
+  // Its terminal was seen, so without it the agent is gone, however soon.
+  const { id } = t.orca.workspaces.at(-1)
+  t.orca.agents[id] = []
+  t.orca.terminals[id] = []
+  assert.equal((await state()).state, 'closed')
+  // Orca did not answer in time, whether or not its error names the workspace.
+  for (const [code, names] of [['timeout', true], ['unavailable', false], ['cancelled', false]]) {
+    t.orca.create = async (p) => { const { workspaceId } = await t.orca.made(p, false); throw hostError(code, names ? `no answer; the workspace was created: ${workspaceId}` : 'no answer') }
+    await assert.rejects(t.start(), /no answer/)
+    assert.deepEqual([(await state()).state, (await state()).error], ['starting', null], code)
+    await assert.rejects(t.start(), /already has an agent/)
+    // It never comes: another one can start.
+    link().at -= 6 * 60000
+    assert.equal((await state()).state, 'closed')
+  }
+  assert.equal(t.creates().length, 4)
+})
+
 on('Orca refuses: nothing was made, the card is as before and can try again', async (t) => {
   t.orca.create = async () => { throw hostError('action_failed', "this project's setup script needs a decision; pass setup: 'skip' or create it in Orca") }
-  await assert.rejects(t.start(), /setup script needs a decision/)
+  await assert.rejects(t.start(), /asks each time whether to run its setup script\. In Orca's settings for the project/)
   assert.deepEqual(await t.ask('agent.state'), {})
   t.orca.create = (p) => t.orca.made(p, true)
   assert.equal((await t.start()).error, null)
@@ -318,6 +350,33 @@ on('an agent\'s state is live, survives restarts of the worker and of Orca, and 
   assert.deepEqual([(await state()).state, (await state()).live], ['removed', false])
   await assert.rejects(t.ask('agent.open', { task: 'AP-04' }), /no longer exists/)
   assert.equal((await t.start()).error, null, 'another one can start')
+})
+
+on('a board copied in two worktrees: an agent started from the copy writes to that copy, and only its card shows it', async (t) => {
+  const row = (id) => {
+    const dir = tmp(id)
+    writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(t.file))
+    writeFileSync(path.join(dir, 'kanvas.kanvas'), 'copied launcher')
+    t.orca.workspaces.push({ id, kind: 'worktree', name: id, path: dir, projectId: 'p-site', branch: id, hostId: 'local' })
+    return dir
+  }
+  const first = row('one')
+  await sleep(20)
+  const second = row('two')
+  try {
+    const { boards } = await t.ask('boards.list')
+    const isCopy = Object.fromEntries(boards.map((b) => [b.name, /^copy · /.test(b.detail)]))
+    assert.deepEqual([isCopy.one, isCopy.two], [false, true], JSON.stringify(boards))
+    const one = { workspace: 'one', launcher: 'copied launcher' }, two = { workspace: 'two', launcher: 'copied launcher' }
+    const o = await t.ask('agent.options', { task: 'AP-04', ...two }), file = path.join(second, 'kanvas.json')
+    assert.equal(o.project, 'p-site')
+    assert.ok(o.prompt.includes(`kanvas --board ${file} show AP-04`))
+    await t.start({ ...two, project: o.project, prompt: o.prompt })
+    // Not the original's, nor the board of the project it works in.
+    assert.equal((await t.orca.launched[0].env).KANVAS_BOARD, file)
+    assert.equal((await t.ask('agent.state', two))['AP-04'].state, 'working')
+    assert.deepEqual(await t.ask('agent.state', one), {})
+  } finally { for (const d of [first, second]) rmSync(d, { recursive: true }) }
 })
 
 on('two boards with the same card ids keep their agents apart', async (t) => {

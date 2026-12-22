@@ -50,10 +50,15 @@ its menu. The dialog shows what will happen, and nothing starts until you press 
 
 Orca then creates a workspace named after the card (`ap-04-3f9c1e`), a new branch and worktree, and starts the agent in it.
 The agent needs the Kanvas CLI installed. Because every command names the board, it changes this board wherever it works;
-the workspace also gets `KANVAS_BOARD`, for agents you start there later.
+the workspace also gives `KANVAS_BOARD` to the agents Orca starts there later in a terminal.
 
 Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
 one agent at a time: a double click, a second tab or a retry does not start another one.
+
+If the project has a setup script, Orca runs it before the agent, and the card says **Starting** meanwhile. If Orca or
+the plugin restarts during that time, or Orca does not answer, the card waits five minutes for the agent before it lets
+you start another one. If the project is set to ask each time whether to run its setup, Orca refuses the launch and
+nothing is created: choose in Orca's settings for the project whether setup runs, or create the workspace in Orca.
 
 The card then shows its agent: **Starting**, **Working**, **Waiting** (for you) or **Finished** (its turn). A click goes
 to its terminal; with the keyboard, use the same button in the card's panel. **Open** means that Orca has no status for it

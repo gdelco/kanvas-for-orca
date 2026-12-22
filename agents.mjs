@@ -9,8 +9,11 @@ import { findCli, findTask, ID_RE, readConfig, readiness, runCli } from './appro
 
 // Orca's own limit for a prompt.
 export const MAX_PROMPT = 4096
-// A launch this worker did not see end (Orca or the worker restarted): Orca may still be making the workspace.
+// A launch this worker did not see end (Orca or the worker restarted): Orca may still be making the workspace, or running
+// the project's setup in it, which comes before the agent.
 const GRACE_MS = 5 * 60000
+// Errors that do not say whether Orca goes on with the launch, even when they name the workspace.
+const UNSURE = ['timeout', 'unavailable', 'cancelled']
 const KEY = 'agents/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
 const fail = (code, message) => Object.assign(new Error(message), { code })
@@ -94,10 +97,11 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
   async function look(board, id, link) {
     const { workspaces, truncated } = await call('workspace.list')
     // Made while nobody was listening (a restart, a lost answer): found by its name, which no other workspace has.
+    const early = Date.now() - link.at < GRACE_MS
     const w = link.workspace ? workspaces.find((x) => x.id === link.workspace) : workspaces.find((x) => x.projectId === link.project && x.name === link.name)
     if (!w) {
       if (truncated) return { state: 'unknown' }
-      return { state: link.workspace ? 'removed' : Date.now() - link.at < GRACE_MS ? 'starting' : 'lost' }
+      return { state: link.workspace ? 'removed' : early ? 'starting' : 'lost' }
     }
     watched.add(w.id)
     let found
@@ -109,7 +113,7 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
       if (mine) found = { state: mine.state, terminal: mine.terminalId }
       // Its terminal is open but Orca has no status for it (it just started, it does not report one, or it ended).
       else if ((await call('terminal.list', { workspaceId: w.id })).terminals.some((x) => x.id === link.terminal)) found = { state: 'open', terminal: link.terminal }
-      else found = { state: link.error ? 'failed' : 'closed', terminal: null }
+      else found = { state: link.error ? 'failed' : early && !link.terminal ? 'starting' : 'closed', terminal: null }
     } catch { return { state: 'unknown', workspace: w.id, terminal: link.terminal } }
     if (link.workspace !== w.id || (found.terminal && found.terminal !== link.terminal)) {
       await change(board, (cards) => { if (cards[id]?.name === link.name) Object.assign(cards[id], { workspace: w.id, terminal: found.terminal ?? cards[id].terminal }) })
@@ -195,12 +199,17 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
           const [, told] = /; the workspace was created: (\S.*)$/s.exec(e.message) ?? []
           const { workspaces } = await call('workspace.list').catch(() => ({ workspaces: [] }))
           const there = told ?? workspaces.find((w) => w.projectId === p.id && w.name === name)?.id
+          // No answer is no proof that nothing happened: the card keeps the launch until Orca shows it, or time is up.
+          if (UNSURE.includes(e.code)) {
+            if (there) await set({ workspace: there })
+            throw e
+          }
           if (there) {
             await set({ workspace: there, error: e.message.slice(0, 500) })
             return { workspace: name, error: e.message }
           }
-          // No answer is no proof that nothing happened: the card keeps the launch until Orca shows it, or time is up.
-          if (!['timeout', 'unavailable', 'cancelled'].includes(e.code)) await undo()
+          await undo()
+          if (/setup script needs a decision/.test(e.message)) throw fail(e.code, 'this project asks each time whether to run its setup script. In Orca\'s settings for the project, choose whether setup runs, then start the agent again; or create the workspace in Orca')
           throw e
         }
         // If this cannot be saved, look() finds the workspace by its name.

@@ -177,10 +177,11 @@
 
   // A card's agent (started from it, on this computer) and its pull request. The worker says how each agent is, as
   // Orca tells it; nothing of this is in kanvas.json.
-  let agents = {}
+  /** @type {null | Record<string, any>} */
+  let agents = null // until the worker says
   const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started' }
   const agentSays = (/** @type {any} */ a) => ({
-    starting: 'is starting: Orca is making its workspace',
+    starting: 'is starting: Orca is making its workspace or running the project\'s setup',
     working: 'is working',
     waiting: 'is waiting for you',
     blocked: 'is waiting for you',
@@ -193,7 +194,7 @@
     lost: 'did not start: Orca has no workspace for it',
   })[a.state]
   // One that is gone says nothing on a card that is done.
-  const agentOf = (t) => { const a = agents[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
+  const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
 
   // The pull or merge requests a card links to, newest note first and then the description. The text is anyone's: only
   // an https address with the shape of a request counts, and the link is made again from its host and path.
@@ -276,14 +277,14 @@
       else toast(`Agent started on ${id}, in the workspace ${r.workspace}`)
     } catch (e) {
       kept.set(id, chosen)
-      if (e.code === 'timeout') toast(`Orca is still making the workspace for ${id}; the card will show its agent`)
+      if (['timeout', 'unavailable', 'cancelled'].includes(e.code)) toast(`Orca did not say whether the agent of ${id} started; the card will show it`)
       else toast(`No agent was started on ${id}: ${e.message}`, 'error')
     }
     showAgents()
   }
 
   // Read again when the worker says an agent changed and, while one is there, every few seconds: a closed terminal or a
-  // removed workspace sends no event.
+  // removed workspace sends no event. Also until the first answer, which a worker that restarts loses.
   async function showAgents() {
     const now = await ask('agent.state', {}).catch(() => null)
     if (!now || JSON.stringify(now) === JSON.stringify(agents)) return
@@ -291,7 +292,7 @@
     if (document.querySelector('.board-title')) kanvas()?.render()
   }
   orca.plugin.on?.('agents', () => { if (workspace) showAgents() })
-  setInterval(() => { if (document.visibilityState !== 'hidden' && Object.values(agents).some((a) => a.live)) showAgents() }, 5000)
+  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || Object.values(agents).some((a) => a.live))) showAgents() }, 5000)
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
 .orca-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; line-height: 16px; white-space: nowrap; text-decoration: none; }
 .card-foot:has(.orca-chip) { gap: 6px; }

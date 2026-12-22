@@ -701,6 +701,34 @@ test('a tab opened while the worker does not answer finds its board once it does
   }
 })
 
+// The tab opens while the worker restarts: it is told where its board is, and then nothing for a while, neither the
+// board nor its agents.
+test('a tab that recovers by itself also shows the agent of a card', { skip, timeout: 60000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-back-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const wt = { id: 'identity:wt2:local:1', kind: 'worktree', name: 'ap-04-abcdef', path: '/srv/code/x', projectId: 'app', branch: 'x', hostId: 'local' }
+  const link = { project: 'app', projectName: 'app', agent: 'claude', name: wt.name, at: Date.now(), workspace: wt.id, terminal: 'term_1', error: null }
+  let down = true
+  const b = await browser()
+  try {
+    const t = tools(b)
+    const state = await openPlugin(b, dir, { lose: (name) => down && name !== 'board.locate', results: {
+      'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }, wt], truncated: false },
+      'storage.get': ({ key }) => ({ value: key.startsWith('agents/') ? { board: dir, cards: { 'AP-04': link } } : null }),
+      'agents.list': { agents: [{ terminalId: 'term_1', title: null, agent: 'claude', state: 'working', stateStartedAt: 1 }] },
+    } })
+    await t.until(`!document.getElementById('welcome').hidden && !!document.querySelector('.welcome-card button')`, 'the reason', 15000)
+    down = false
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.getElementById('welcome').hidden`, 'the board, by itself', 8000)
+    await t.until(`document.querySelector('.card[data-id="AP-04"] .orca-working')`, 'its agent', 8000)
+    assert.deepEqual(state.problems.filter((p) => !/no board from the page or server/.test(p)), [])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('Start agent… on a ready card, its state and its pull request on the card: confirmed in the dialog, by mouse and keyboard, light and dark', { skip, timeout: 120000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-bin-')), oldPath = process.env.PATH
   writeFileSync(path.join(bin, 'orca-ide'), `#!/bin/sh\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true},{"id":"codex","name":"Codex","default":false}]}}'\n`)
