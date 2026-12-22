@@ -541,8 +541,8 @@ on('a card an automation\'s agent has claimed: no second agent, until that one s
   const a = await noticed(t), notice = await a.sent()
   assert.deepEqual((await claim(await a.entry(), notice.id)).ready, ['AP-04'])
   await assert.rejects(t.start(), /automation run already claimed AP-04/)
-  const { state, agent, live } = (await t.ask('agent.state'))['AP-04']
-  assert.deepEqual([t.creates(), state, agent, live], [[], 'received', 'the automation', false])
+  const { state, agent } = (await t.ask('agent.state'))['AP-04']
+  assert.deepEqual([t.creates(), state, agent], [[], 'received', 'the automation'])
   // Its agent left a note and gave the card back.
   t.edit((b, task) => { task('AP-04').notes = [{ at: new Date(Date.now() + 1000).toISOString(), by: 'claude', text: 'I stop here' }] })
   assert.equal((await t.start()).error, null)

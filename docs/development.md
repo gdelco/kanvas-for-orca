@@ -9,14 +9,13 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | --- | --- |
 | `orca-plugin.json` | The manifest (v2). |
 | `worker.mjs` | The plugin's worker: finds boards, reads and writes `kanvas.json` with the CLI's lock, images, the board menu, New board, Open Kanvas, the status bar item. |
-| `agents.mjs` | Agents started from a card: what the dialog offers, the launch, each card's agent, and how it goes on when a person answers. |
+| `agents.mjs` | Agents started from a card: what the dialog offers, the launch, and each card's agent. |
 | `models.mjs` | How each agent's own tool is asked for its models and efforts, and how its answer is read. No model or level is written here. |
-| `auto.mjs` | Who works on each board: what the person chose, and what waits. |
-| `bots.mjs` | The person's Orca bots: the list, and the message each one gets by Orca's own mail. |
-| `approvals.mjs` | What a person's approvals start (docs/agents.md): the registry, an agent on each card, a message to a bot or an automation, and the agent's receiver CLI. |
+| `bots.mjs` | Who hears of each board, nobody or one of the person's Orca bots: the choice, the message it gets, and what each card shows. |
+| `approvals.mjs` | The registry of what a person approves and writes, for a bot or an automation (docs/agents.md), and the agent's receiver CLI. |
 | `panel.tsx` | The **Kanvas** sidebar panel (Orca components). |
 | `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
-| `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board, Start agent…, a card's agent and pull request. |
+| `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board, Start agent…, a card's agent and pull request, who hears of the board. |
 | `build.mjs` | Rebuilds `editor/kanvas.html` from the pinned upstream page. |
 | `tools/images.mjs` | Draws `images/icon.png` and `images/cover.png` (from `tools/cover-graph.png`). |
 | `test/` | Tests and the made-up sample board (`test/fixtures/trailhead.json`). |
@@ -68,9 +67,9 @@ orca plugin test .              # every test/*.test.mjs
   a launch cut short, a chosen model (the exact `orca worktree create` arguments, with a fake `orca-ide` program, and what
   each of its answers means), a slow project setup, a workspace without its agent, a board copied in two worktrees, closed
   terminals, approvals waiting or claimed, and with `KANVAS_PY` the prompt's own commands from another project.
-- `test/auto.test.mjs`, `test/bots.test.mjs` and `test/answers.test.mjs`: who works on a board, against the stand-in Orca of
-  `test/orca.mjs` (bots, its mail, terminals and workspaces, all fake): an agent for each card you approve; a bot told by a
-  message, claimed once, and the agent it links to a card; what replies, cards sent back and notes do in both.
+- `test/bots.test.mjs`: who hears of a board, against the stand-in Orca of `test/orca.mjs` (bots, its mail, terminals and
+  workspaces, all fake): a bot told by a message, claimed once; replies, cards sent back and notes; a bot paused or gone, a
+  closed chat, a restart; the agent it links to a card; a board with an automation; who may change it; and the panel.
 - `test/models.test.mjs`: the models and efforts of each agent, with stand-ins of the agents' tools (`test/tools.mjs`)
   that say what the real ones say: each list, no list, garbage, errors, a login, too much output, one that hangs and what
   it started, one question at a time, and what is kept.

@@ -1,8 +1,8 @@
 # Agents and Kanvas for Orca
 
 Kanvas for Orca shows the board; agents work on it through the Kanvas CLI. This guide covers the everyday flow, **who
-works on a board** (nobody, one of your Orca bots, or an agent for each card you approve), and the optional **agent approvals**, which let an
-approval start an Orca automation of yours.
+hears what you do on a board** (nobody, or one of your Orca bots), and the optional **agent approvals**, which let an approval
+start an Orca automation of yours.
 
 ## 1. Agents on the board (no configuration)
 
@@ -192,102 +192,55 @@ export KANVAS_BOARD="$(git worktree list --porcelain | sed -n '1s/^worktree //p'
 
 Nothing is written in your worktrees: no copy of the board, no link.
 
-## 2. Who works on a board (nobody by default)
+## 2. Who hears what you do on a board (nobody by default)
 
-The board's header says who hears of what you do there: **Nobody**, the name of a bot, or **Agent per card**. Click it to
-choose. The **Kanvas** panel at the side has the same setting for every board, **Who works on this board**:
+The board's header says it: **Nobody**, or the name of one of your Orca bots. Click it to choose. The **Kanvas** panel at the
+side has the same choice for every board.
 
-- **Nobody**: approving a card only approves it. **Start agent…** is always there.
-- **A bot**: one of your Orca bots is told what you do in the editor: what you approve, your replies, the cards you send back
-  and your notes. It decides who does the work and starts its own agents. The plugin starts none.
-- **An agent for each card**: when you approve a card in the editor, an agent starts on it, as if you had pressed **Start
-  agent…** with the choices of the panel and the prompt that dialog proposes. Everything said above about that agent holds.
-  When you reply to it, or send its card back from Review, it goes on. Choose it and its settings in the panel.
+- **Nobody**: approving a card only approves it, and what you write stays on the card. **Start agent…** is always there.
+- **A bot**: it is told what you do in the editor: what you approve, your replies, the cards you send back and your notes. It
+  decides who does the work and starts its own agents. The plugin starts none.
 
 When you save a note or a reply, or send a card back, the page says who is told. If nobody is, it says that too, with **Choose
 who…** next to it. Once you have chosen **Nobody** yourself, it no longer does.
 
 On a board that your `approvals.json` gives to [an automation](#3-agent-approvals-optional-off-by-default), approvals go only to
 that automation, exactly as before, and the cards show **Sent to** and **Received by** its bot. That automation knows nothing but
-approvals, so the header says, for example, **Otis · approvals only**. A click lets you choose **who hears the rest**, your
-replies, the cards you send back and your notes: nobody, or a bot, the same one or another, which gets them as messages. Nothing
-changes in the automation, its prompt or `approvals.json`.
+approvals, so the header says, for example, **Otis · approvals only**. There you choose who hears the rest, your replies, the
+cards you send back and your notes: nobody, or a bot, the same one or another. Nothing changes in the automation, its prompt or
+`approvals.json`.
 
-If you change this setting while something waits, what waits ends there: the cards stay in **To do**, and whoever comes next is
-told nothing of them. From one bot to another, what waits goes to the new one. What a bot already has, and agents already
-working, go on. A card never gets two agents: starting one takes it back from a bot that has not claimed it, and is refused
-once the bot has.
+The choice is kept in the plugin's storage on this computer. Only you change it: in a board's header, for that board and no
+other, or in the panel. Nothing written in a repository, a board or a card can turn it on or change it.
 
 ### A bot
 
-Choose **A bot**, then the bot. There is nothing else to set up: no automation, no file, no ids.
-
-The first message starts a chat of this board with that bot, and all the next ones go there, so the bot remembers. You can
-choose another of its chats in **Chat**. If that chat is closed, the next message starts a new one.
+Choose it and there is nothing else to set up: no automation, no file, no ids. The first message starts a chat of this board
+with that bot, and all the next ones go there, so the bot remembers. If you close that chat, the next message starts a new one.
 
 - Only what you do in the editor is told: an approval (**Approve**, `A`, **Approve all**), a reply to an agent's question, a card
   sent back from Review, and any other note you write on a card. Never what the CLI, an agent, a change of the file or YOLO does.
 - It waits 8 seconds, so that **Undo** cancels it, and all that you do in a row is one message. A card that waits for
-  others is told once they are done. One edited after you approved it is not told: approve it again.
-- The message is fixed: the path of the board, the ids of the cards, what you did on each and the commands to run. It never has a title, a
-  description or a note. The bot reads each card with the Kanvas CLI, which it needs.
+  others is told once they are done. One edited after you approved it is not told, and says so: approve it again.
+- The message is fixed: the path of the board, the ids of the cards, what you did on each and the commands to run. It never has
+  a title, a description or a note. The bot reads each card with the Kanvas CLI, which it needs.
 - The bot claims the message with `node ~/.kanvas-for-orca/approvals.mjs claim <message> --board <kanvas.json>`, as the message
-  says. That works once, and answers which cards are still as you approved them (`ready`), which ones you
-  replied to (`replied`), sent back (`sentBack`) or wrote a note on (`noted`), and which to leave (`skipped`, with the reason). The [exit codes](#how-it-works) are those of agent approvals.
+  says. That works once, and answers which cards are still as you approved them (`ready`), which ones you replied to
+  (`replied`), sent back (`sentBack`) or wrote a note on (`noted`), and which to leave (`skipped`, with the reason). The
+  [exit codes](#how-it-works) are those of agent approvals.
 - The card shows who has it, and changes by itself in a few seconds while the board is open: **Sent to** the bot, then **Received
   by** it once it claims the message, and then the agent that works on it.
 - The bot says which agent that is with `node ~/.kanvas-for-orca/approvals.mjs link <ID> --workspace <workspace> --board
-  <kanvas.json>`, as the message tells it. The workspace is its name, its path or its id in Orca, which must know it (exit code 2 if
-  it does not). The card then shows that agent as one started from the card, working, waiting for you or finished, and a click
-  goes to its terminal. That is all a link does: it starts, closes and types nothing, and it takes no place. A card has one, the last.
+  <kanvas.json>`, as the message tells it. The workspace is its name, its path or its id in Orca, which must know it (exit code 2
+  if it does not). The card then shows that agent as one started from the card, and a click goes to its terminal. That is all a
+  link does: it starts, closes and types nothing. A card has one, the last.
 - If the bot is paused or gone, or Orca does not take the message, the card and the **Kanvas** status bar item say so. The
   message is kept, also when Orca restarts, and tried every minute and when you click that item. It arrives once.
+- If you choose another bot, what waits goes to that one. If you choose **Nobody**, it ends there. What a bot already has goes on.
+- **Start agent…** takes a card back from a bot that has not claimed it, and is refused once the bot has.
 
-A bot runs on its own: a message can start work and use up its limits. **Pause** keeps what you do here until **Resume**.
-
-### An agent for each card
-
-You choose in the panel:
-
-- **Project**: where the work is. A `Repo: <project name in Orca>` line in a card goes first, as in the dialog. If that line
-  names no project or several, or there is neither line nor project, nothing starts, and the card and the panel say why.
-- **Agent**, **Model** and **Effort**: as in the dialog.
-- **Agents at once**: 2, unless you choose another number, up to 10.
-
-When you answer it:
-
-- **You reply to its question, or send its card back from Review**: that agent goes on, on its own. Any other note stays on the
-  card, and it is not told. All that you write before it is told is one message.
-- If it ended its turn, it is told at once (after 8 seconds, for **Undo**). If it is at work, or waits for you in its terminal, it
-  is told when that turn ends.
-- If it ended or its terminal is closed, a new one, the same agent on the same model, starts in the same workspace, where the
-  branch and the changes are. It has not the memory of the one before: it reads the card. The card says so.
-- If its workspace is gone, or no agent was started from this plugin on the card, nobody is told, and the page says so.
-- The plugin types nothing in any terminal. It uses Orca's own mail between agents (`orca orchestration send`): Orca keeps the
-  message, waits until the agent can read it, and shows it a fixed notice of its own, never your words or the card's.
-- An agent that goes on needs a place too.
-
-What starts one, and what does not:
-
-- Only an approval you give in the editor: the **Approve** button, `A`, **Approve all**. Never a card moved by the CLI, an
-  agent, a change of the file or YOLO, nor one you drag to **To do**. Cards approved before you chose this are left alone.
-- The page says what will start when you approve, with **Undo**. The start waits 8 seconds, and Undo in time cancels it.
-- A card that waits for others starts once they are done. One whose title or description changed after you approved it does
-  not start: approve it again. Neither does one deleted, or no longer in **To do**.
-- When there is no place, the cards wait in the order you approved them. An agent has a place from its start and while it
-  works, waits for you, or Orca cannot say how it is. It leaves it when it finishes its turn, when its terminal is closed,
-  or if it could not start. Agents you start yourself on the board's cards take a place too, but you can always start one.
-- If an agent cannot start, the card and the panel say why, and it is not tried again by itself: approve the card again, or
-  use **Start agent…**.
-- If Orca or the plugin restarts, the cards that wait go on waiting, and none starts twice.
-
-**Pause** starts nothing more until **Resume**; what you do meanwhile waits. If you go back to **Nobody**, the cards
-that wait stay in **To do**, and nothing starts on them. In both cases, agents already working go on: close their terminals
-if you want them to stop.
-
-Who works on a board, and how, is kept in the plugin's storage on this computer. Only you change it, with **Save** or **Pause**
-on the board, which reach that board and no other, or in the panel. Nothing written in a repository, a board or a card can turn
-it on, raise the limit, or choose the bot, the agent or its model.
+A bot runs on its own: a message can start work and use up its limits. To stop for a while, pause the bot in Orca: what you do
+here waits for it.
 
 ## 3. Agent approvals (optional, off by default)
 

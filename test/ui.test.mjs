@@ -116,6 +116,8 @@ function tools(b) {
   return { evaluate, until, center, mouse, click, drag, key, shot }
 }
 
+/** @type {any} */
+let running = null // the worker of the last page opened
 // The page as Orca shows it: plugin files under the frame CSP, `orca` defined before any page script, the worker
 // behind `orca.plugin.request`, with Orca's limits on every message (limits.mjs). `hold` delays the worker's answers to board reads, to time an agent's write.
 // `results` replaces host answers (another workspace list); `launcher` is the document of the editor opened.
@@ -125,7 +127,8 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
     'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'trailhead', terminals: [] },
     ...results,
   } })
-  const worker = limited(await mountWorker(main, { host }))
+  await running?.deactivate() // one at a time, as in Orca: that of the test before would also serve this one's config
+  const worker = running = limited(await mountWorker(main, { host }))
   // `lose(name)` true: that request is lost, as when the worker restarts while it runs; it never gets an answer.
   // `meet(name, input)` runs before a request reaches the worker: it can wait, or throw what Orca would refuse.
   const state = { refused: [], problems: [], writes: [], asked: [], hold: null, meet: null, worker, lose }
@@ -373,7 +376,7 @@ test('Approve in the editor: only explicit approvals are announced, an undone on
     assert.deepEqual(r.approvals.map((a) => [a.task, a.status]), [['AP-03', 'dropped'], ['AP-03', 'waiting'], ['LN-04', 'noticed']])
     assert.equal(r.approvals[0].reason, 'undone: back in Proposed')
     assert.deepEqual(r.approvals[1].waitingOn, ['AP-02', 'MP-04'])
-    assert.equal(calls().length, 1)
+    assert.deepEqual(calls().map((a) => a.slice(0, 2)), [['automations', 'run']])
     const args = calls()[0]
     assert.deepEqual(args, ['automations', 'run', '--id', AUTOMATION, '--json'])
     assert.deepEqual(readdirSync(dir).sort(), ['kanvas.json', 'kanvas.kanvas'], 'nothing written in the project but the board')
@@ -1408,7 +1411,7 @@ test('Start agent…: models that come late, a tool that fails, a model no longe
   }
 })
 
-/** What the tests of who works on a board do in the page: `approve` a card in its panel, and wait for its `chip` or a `toast`.
+/** What the tests of who hears of a board do in the page: `approve` a card in its panel, and wait for its `chip` or a `toast`.
  *  What the worker posts reaches the page, until `stop`. */
 function crewTools(t, state) {
   let n = 0
@@ -1454,16 +1457,16 @@ test('A bot on the board: Approve says it is told, and the card shows who has it
     await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
     await t.click('#zoom-fit')
     const board = path.join(dir, 'kanvas.json')
-    await state.worker.request('auto.set', { board: 'ws1', who: 'bot', bot: { id: 'b-1', name: 'Marta' } }, { panel: 'boards' })
+    await state.worker.request('bots.set', { board: 'ws1', bot: { id: 'b-1', name: 'Marta' } }, { panel: 'boards' })
     await sleep(300)
     await page.approve('AP-03')
-    await page.toast('Approved AP-03. Marta is told once AP-02, MP-04 are done.')
+    await page.toast('Approved AP-03. Marta is told once what it waits for is done')
     await page.approve('LN-03')
     await page.toast('Approved LN-03. Marta is told')
     while (state.writes.length < 2) await sleep(20) // agent() takes no lock, as the CLI does: not while the page saves
     agent(dir, (x) => { for (const id of ['MP-04', 'LN-02', 'AP-02']) x.tasks.find((k) => k.id === id).state = 'done' })
     await page.chip('AP-03', 'Not sent')
-    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"] .orca-chip').title`), 'Marta is not told yet: Marta is paused in Orca. It is tried every minute')
+    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"] .orca-chip').title`), 'Marta was not told: Marta is paused in Orca. It is tried every minute')
     if (shots) await page.shots(b, 'bot-not-sent')
     says({ ok: true, result: { message: { id: 'msg_1', to_handle: 'orca_session_id:c-1' } } })
     await page.chip('LN-03', 'Sent to Marta')
@@ -1490,7 +1493,6 @@ test('A bot on the board: Approve says it is told, and the card shows who has it
     await page.open('MP-03')
     await page.note('This one')
     await page.toast('Replied to MP-03. Marta is told in a few seconds.')
-    await page.chip('MP-03', 'Queued')
     await page.open('AP-04')
     await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Send back').click()`)
     await t.until(`document.querySelector('dialog[open] textarea')`, 'what to change')
@@ -1498,7 +1500,7 @@ test('A bot on the board: Approve says it is told, and the card shows who has it
     await page.toast('Sent AP-04 back. Marta is told in a few seconds')
     await page.open('MP-02')
     await page.note('By the way')
-    await page.chip('MP-02', 'Queued')
+    await page.toast('Note saved on MP-02. Marta is told in a few seconds.')
     const wrote = () => JSON.parse(readFileSync(registryOf(path.join(dir, 'kanvas.json')), 'utf8')).approvals.filter((a) => a.kind).map((a) => [a.task, a.kind])
     assert.deepEqual(wrote(), [['MP-03', 'reply'], ['AP-04', 'back'], ['MP-02', 'note']])
     assert.deepEqual([state.problems, state.refused], [[], []])
@@ -1522,14 +1524,13 @@ test('A note stays where it is written, and the header says who hears of it and 
     set('AP-02', { state: 'review', started: { by: 'claude', at: at(200) }, notes: [{ at: at(190), by: 'claude', text: 'Plan: read the route aloud' }, { at: at(120), by: 'claude', text: 'Turns are spoken 50 m before; tested on two trails.' }] })
     set('MP-03', { state: 'doing', started: { by: 'claude', at: at(100) }, notes: [{ at: at(90), by: 'claude', text: 'Plan: one file per region' }, { at: at(60), by: 'claude', text: 'Question: which map?' }] })
     // Text that looks like the settings is text.
-    set('LN-03', { desc: 'who: bot <button type="button" id="orca-crew" onclick="chooseWho()">Save</button>', who: 'bot', auto: { who: 'bot' } })
-    Object.assign(x, { who: 'bot', auto: { who: 'bot', bot: { id: 'b-1', name: 'Marta' } } })
+    set('LN-03', { desc: 'bot: Marta <button type="button" id="orca-crew" onclick="chooseWho()">Marta</button>', bot: 'b-1' })
+    Object.assign(x, { hears: { bot: { id: 'b-1', name: 'Marta' } } })
   })
   for (const name of ['orca', 'orca-ide']) {
     writeFileSync(path.join(bin, name), `#!/bin/sh
 case "$1 $2" in
   "bot list") echo '{"ok":true,"result":{"bots":[{"id":"b-1","name":"Marta"},{"id":"b-2","name":"Otis","paused":true}]}}' ;;
-  "bot chats") echo '{"ok":true,"result":{"chats":[{"id":"c-1","title":"Trail plans"}]}}' ;;
   "automations show") echo '{"ok":true,"result":{"automation":{"bot":{"botId":"b-2"}}}}' ;;
   *) echo '{"ok":true,"result":{"message":{"id":"msg_1","to_handle":"orca_session_id:c-9"}}}' ;;
 esac
@@ -1544,9 +1545,11 @@ esac
     const t = tools(b), state = await openPlugin(b, dir)
     page = crewTools(t, state)
     const crew = (text) => t.until(`document.querySelector('#orca-crew .orca-what')?.textContent === ${JSON.stringify(text)}`, `the header says ${text}`)
-    const settings = async () => (await state.worker.request('auto.boards', {}, { panel: 'boards' }))[0].settings
-    const press = (text, where = 'dialog[open]') => t.evaluate(`[...document.querySelector('${where}').querySelectorAll('button')].find((x) => x.textContent.trim().startsWith(${JSON.stringify(text)})).click()`)
-    const pick = (value) => t.evaluate(`document.querySelector('dialog[open] input[value="${value}"]').click()`)
+    const press = (text, where = '.orca-menu') => t.evaluate(`[...document.querySelector('${where}').querySelectorAll('button')].find((x) => x.textContent.trim().startsWith(${JSON.stringify(text)})).click()`)
+    const choices = async () => {
+      await t.until(`document.querySelector('.orca-bots') && !document.querySelector('.orca-bots [role=status]')`, 'the bots')
+      return t.evaluate(`[...document.querySelectorAll('.orca-menu button')].map((x) => (x.getAttribute('aria-checked') === 'true' ? '* ' : '') + x.innerText.replace(/\\s+/g, ' ').trim())`)
+    }
     const quiet = () => t.evaluate(`document.querySelectorAll('.toast').forEach((x) => x.remove())`)
     const notes = () => t.evaluate(`[...document.querySelectorAll('#panel .notes .note-text')].map((x) => x.textContent.trim())`)
     const block = () => t.evaluate(`document.querySelector('#panel .now').innerText`)
@@ -1578,27 +1581,14 @@ esac
     assert.deepEqual(await notes(), ['Plan: one file per region', 'Question: which map?', 'The new one'])
     assert.match(await foot('MP-03'), /claude · 1h ago.*You · now/)
     // Changes asked of a proposal stay in its block, and are the person's.
-    assert.equal(state.asked.includes('auto.set'), false, 'nothing until the person chooses')
+    assert.equal(state.asked.includes('bots.set'), false, 'nothing until the person chooses')
 
-    // From that same message: a bot, in a new chat.
+    // From that same message: a bot.
     await press('Choose who…', '#toasts')
-    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser')
-    assert.equal(await t.evaluate(`document.querySelector('dialog[open] :checked').value`), 'nobody')
-    await pick('bot')
-    await t.until(`document.querySelector('dialog[open] .orca-row').hidden === false && document.querySelector('dialog[open] .orca-why').textContent === ''`, 'the bots')
-    await press('Save')
-    await t.until(`document.querySelector('.orca-menu')`, 'it asks which bot')
-    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('.orca-menu button')].map((x) => x.innerText.replace(/\\s+/g, ' ').trim())`), ['Marta', 'Otis paused'])
-    assert.equal((await settings()).who, 'nobody')
-    if (shots) await t.shot('chooser-bots')
-    await press('Marta', '.orca-menu')
-    await t.until(`document.querySelector('dialog[open] .orca-row').innerText.includes('New chat')`, 'a new chat')
-    await sleep(300)
-    if (shots) await page.shots(b, 'chooser')
-    await press('Save')
+    assert.deepEqual(await choices(), ['* Nobody', 'Marta', 'Otis paused'])
+    await press('Marta')
+    await page.toast('Marta hears what you do here from now on')
     await crew('Marta')
-    const { who, bot, chat } = await settings()
-    assert.deepEqual([who, bot, chat], ['bot', { id: 'b-1', name: 'Marta' }, null])
     await t.evaluate(`document.querySelector('#panel .p-back').click()`)
     if (shots) await page.shots(b, 'header-bot')
     await quiet()
@@ -1607,16 +1597,20 @@ esac
     await page.toast('Note saved on MP-02. Marta is told in a few seconds.')
     assert.equal(await t.evaluate(`document.querySelector('#toasts').textContent.includes('Choose who')`), false)
 
-    // Pause; then nobody, said by the person: the notes after that say nothing.
+    // Nobody, said by the person: the notes after that say nothing.
+    await t.evaluate(`document.querySelector('#panel .p-back').click()`)
+    await quiet()
     await t.click('#orca-crew')
-    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser again')
-    await press('Pause')
-    await crew('Marta · paused')
-    await t.click('#orca-crew')
-    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser again')
-    await pick('nobody')
-    assert.match(await t.evaluate(`document.querySelector('dialog[open]').innerText`), /What Marta already has goes on. What still waits here goes to nobody/)
-    await press('Save')
+    assert.deepEqual(await choices(), ['Nobody', '* Marta', 'Otis paused'])
+    if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
+      await b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+      await sleep(500)
+      if (!await t.evaluate(`!!document.querySelector('.orca-menu')`)) await t.click('#orca-crew')
+      await choices()
+      await t.shot(`chooser-${theme}-${width}`)
+    }
+    await press('Nobody')
     await crew('Nobody')
     await quiet()
     await page.open('MP-02')
@@ -1632,11 +1626,10 @@ esac
     await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 600 }) // away from the button: no tooltip
     if (shots) await page.shots(b, 'header-automation')
     await t.click('#orca-crew')
-    await t.until(`document.querySelector('dialog[open]')?.innerText.includes('Otis already hears what you approve here')`, 'the chooser of an automation')
-    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('dialog[open] input[name=who]')].map((x) => x.value)`), ['nobody', 'bot'])
-    if (shots) await page.shots(b, 'chooser-automation')
-    await pick('bot')
-    await press('Save')
+    assert.deepEqual(await choices(), ['* Nobody', 'Marta', 'Otis paused'])
+    assert.match(await t.evaluate(`document.querySelector('.orca-menu').innerText`), /Otis hears what you approve here, through an Orca automation\. Who hears the rest: your notes, your replies and the cards you send back\?/i)
+    if (shots) await t.shot('chooser-automation')
+    await press('Marta')
     await crew('Otis + Marta')
     assert.deepEqual([state.problems, state.refused], [[], []])
     await state.worker.deactivate()
@@ -1646,84 +1639,6 @@ esac
     rmSync(config, { force: true })
     await b.close()
     for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
-  }
-})
-
-test('An agent for each card: Approve says what starts and what waits, its Undo cancels it, and the cards show it', { skip, timeout: 60000 }, async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
-  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
-  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
-  agent(dir, (x) => { for (let n = 11; n < 17; n++) x.tasks.push({ id: `MP-${n}`, title: `Map sheet ${n}`, state: 'proposed', group: 'MP', deps: n === 16 ? ['MP-04'] : [], at: '2026-01-01T00:00:00Z', by: 'agent', desc: '', notes: [] }) })
-  const own = { id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }, workspaces = [own], started = []
-  const results = { 'workspace.list': () => ({ workspaces, truncated: false }), 'project.list': { projects: [{ id: 'app', name: 'trailhead-app', kind: 'git', path: '/srv/app', hostId: 'local', hidden: false }], truncated: false },
-    'agents.list': ({ workspaceId }) => ({ agents: [{ terminalId: `term_${workspaceId}`, title: null, agent: 'claude', state: 'working', stateStartedAt: 1 }] }), 'terminal.list': { terminals: [], truncated: false },
-    'workspace.create': (p) => { const id = `w${started.push(p)}`; workspaces.push({ id, kind: 'worktree', name: p.name, path: `/srv/code/${p.name}`, projectId: 'app', branch: p.name, hostId: 'local' }); return { workspaceId: id, terminalId: `term_${id}` } } }
-  const b = await browser(), delay = io.delayMs
-  let page
-  io.delayMs = 1500
-  try {
-    await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
-    const t = tools(b), state = await openPlugin(b, dir, { results })
-    page = crewTools(t, state)
-    const { toast, approve, chip } = page
-    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
-    await t.click('#zoom-fit')
-
-    // Nobody works on it: as always.
-    await approve('MP-15')
-    await toast('Approved MP-15')
-    assert.doesNotMatch(await t.evaluate(`document.querySelector('#toasts').textContent`), /agent/i)
-
-    await state.worker.request('auto.set', { board: 'ws1', who: 'agent', project: 'app', agent: 'claude', limit: 2 }, { panel: 'boards' })
-    await t.until(`document.querySelector('#orca-crew').textContent === 'Agent per card'`, 'the header says it')
-    if (shots) {
-      await t.evaluate(`document.querySelector('#panel .p-back').click()`)
-      await page.shots(b, 'header-agent')
-    }
-    await approve('MP-14')
-    await toast('Approved MP-14. An agent starts in a few seconds.')
-    await chip('MP-14', 'Queued')
-    await t.evaluate(`[...document.querySelectorAll('.toast button')].at(-1).click()`) // Undo
-    await t.until(`!document.querySelector('.card[data-id="MP-14"] .orca-chip')`, 'no longer queued')
-    await sleep(1800)
-    assert.equal(started.length, 0)
-
-    await approve('MP-16')
-    await toast('Approved MP-16. An agent starts once MP-04 is done.')
-    if (shots) await t.shot('agent-per-card-toast')
-    // All the others at once, in the Board view, which asks first: it says it there too.
-    await t.evaluate(`[...document.querySelectorAll('header button, .seg button')].find((x) => x.textContent.trim() === 'Board').click()`)
-    await t.until(`[...document.querySelectorAll('button')].some((x) => x.textContent.trim() === 'Approve all')`, 'the column')
-    await t.evaluate(`[...document.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Approve all').click()`)
-    await t.until(`document.querySelector('dialog[open]')?.textContent.includes('2 agents start in a few seconds; 2 wait for a place (2 at once); 2 wait for other cards.')`, 'the dialog says it')
-    if (shots) await t.shot('agent-per-card-approve-all')
-    await t.evaluate(`document.querySelector('dialog[open] button[value=ok]').click()`)
-    await toast('2 agents start in a few seconds')
-    await t.evaluate(`[...document.querySelectorAll('header button, .seg button')].find((x) => x.textContent.trim() === 'Graph').click()`)
-    await chip('MP-11', 'Working')
-    await chip('MP-13', 'Queued')
-    await sleep(1800)
-    assert.equal(started.length, 2)
-    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="MP-13"] .orca-chip').title`), 'claude starts here by itself: it waits for a place: 2 at once')
-    // A reply reaches the card's own agent; where none was started from here, the page says so.
-    agent(dir, (x) => { for (const id of ['MP-11', 'MP-03']) Object.assign(x.tasks.find((k) => k.id === id), { state: 'doing', notes: [{ at: '2026-01-01T00:00:00Z', by: 'claude', text: 'Question: which map?' }] }) })
-    await page.open('MP-11')
-    await t.until(`document.querySelector('#panel').textContent.includes('which map?')`, 'the question')
-    await page.note('This one')
-    await toast('Replied to MP-11. Its agent goes on with it when its turn ends.')
-    await t.until(`document.querySelector('#panel .orca-links').textContent.includes('is working. It goes on with what you wrote when its turn ends')`, 'the panel says it')
-    if (shots) await page.shots(b, 'agent-per-card-reply')
-    await page.open('MP-03')
-    await page.note('Any')
-    await toast('Replied to MP-03. Nobody is told: no agent was started here on this card.')
-    if (shots) await page.shots(b, 'agent-per-card')
-    assert.deepEqual([state.problems, state.refused], [[], []])
-    await state.worker.deactivate()
-  } finally {
-    page?.stop()
-    io.delayMs = delay
-    await b.close()
-    rmSync(dir, { recursive: true, force: true })
   }
 })
 
