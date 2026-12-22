@@ -557,7 +557,7 @@ header.top > .brand { flex-shrink: 50; min-width: 90px; }
 #orca-crew .icon:last-child svg { width: 12px; height: 12px; }
 @media (max-width: 1150px), (pointer: coarse) and (max-device-width: 480px), (pointer: coarse) and (max-device-height: 480px) { #orca-crew { order: 1; } }
 @media (min-width: 1151px) {
-  .orca-fit1 .schip .lbl, .orca-fit2 :is(.seg, #display, #new-task) .lbl, .orca-fit3 .search:not(:focus-within) kbd { display: none; }
+  .orca-fit1 .schip .lbl, .orca-fit2 :is(.seg, #display, #new-task) .lbl, .orca-fit3 .search:not(:focus-within) kbd { display: none !important; }
   .orca-fit3 .search input:placeholder-shown:not(:focus) { width: 30px; padding: 0; color: transparent; cursor: pointer; }
   .orca-fit3 .search input:placeholder-shown:not(:focus)::placeholder { color: transparent; }
   .orca-fit4 :is(#chips, #group-filter, #hide-done) { display: none; }

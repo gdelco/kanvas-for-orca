@@ -107,10 +107,10 @@ function tools(b) {
     await b.send('Input.dispatchKeyEvent', { type: 'keyDown', key: k, code, windowsVirtualKeyCode: keyCode, text: k.length === 1 ? k : undefined })
     await b.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: keyCode })
   }
-  const shot = async (name) => {
+  const shot = async (name, clip) => {
     if (!shots) return
     mkdirSync(shots, { recursive: true })
-    const { data } = await b.send('Page.captureScreenshot', { format: 'png' })
+    const { data } = await b.send('Page.captureScreenshot', { format: 'png', clip })
     writeFileSync(path.join(shots, `${name}.png`), Buffer.from(data, 'base64'))
   }
   return { evaluate, until, center, mouse, click, drag, key, shot }
@@ -1643,7 +1643,7 @@ esac
   }
 })
 
-test('The header never cuts the name of who hears: the counters give up their labels first, then the search box closes', { skip, timeout: 60000 }, async () => {
+test('The header never cuts the name of who hears: the counters give up their labels first, then the search box closes', { skip, timeout: 90000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
   writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
@@ -1651,7 +1651,7 @@ test('The header never cuts the name of who hears: the counters give up their la
   const b = await browser()
   try {
     const t = tools(b), state = await openPlugin(b, dir)
-    const size = (width) => b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const size = (width) => b.send('Emulation.setDeviceMetricsOverride', { width, height: 500, deviceScaleFactor: 1, mobile: false })
     await t.until(`document.querySelector('#sync .label').textContent === 'Live' && document.querySelector('#orca-crew')`, 'the header')
     // Orca's font is some 15% wider than the one here.
     await t.evaluate(`document.head.append(Object.assign(document.createElement('style'), { textContent: 'header.top * { letter-spacing: .075em }' })), 0`)
@@ -1659,25 +1659,31 @@ test('The header never cuts the name of who hears: the counters give up their la
     await t.evaluate(`{ const real = orca.plugin.request; orca.plugin.request = (name, ...more) => name === 'agent.state' ? Promise.resolve({ hears: window.__hears }) : real(name, ...more) }`)
     const seen = () => t.evaluate(`(() => {
       const cut = (x) => x.scrollWidth > x.clientWidth, top = document.querySelector('header.top'), shown = (s) => [...top.querySelectorAll(s)].some((x) => x.getClientRects().length)
-      return { name: cut(top.querySelector('.orca-what')), title: cut(top.querySelector('.board-title .t')), page: top.scrollWidth > top.clientWidth, labels: shown('.schip .lbl'), search: (top.querySelector('.search input').offsetWidth > 100) }
+      return { name: cut(top.querySelector('.orca-what')), title: cut(top.querySelector('.board-title .t')), page: top.scrollWidth > top.clientWidth, counters: shown('#chips'), labels: shown('.schip .lbl'), search: (top.querySelector('.search input').offsetWidth > 100) }
     })()`)
     const bot = (name) => ({ id: name, name })
-    for (const [what, text, hears] of [['nobody', 'Nobody', { bot: null }], ['bot', 'Orchestrator', { bot: bot('Orchestrator') }], ['long-bot', 'Release Managers', { bot: bot('Release Managers') }],
-      ['approvals-only', 'Orchestrator · approvals only', { bot: null, automation: 'Orchestrator' }], ['two', 'Orchestrator + Release Managers', { bot: bot('Release Managers'), automation: 'Orchestrator' }]]) {
-      await size(1500)
-      await t.evaluate(`window.__hears = ${JSON.stringify(hears)}; window.__orcaPost('agents', {})`)
-      await t.until(`document.querySelector('#orca-crew .orca-what').textContent === ${JSON.stringify(text)}`, text)
-      for (const width of [2400, 1678, 1500, 1200, 1100, 560]) for (const theme of ['light', 'dark']) {
-        await size(width)
-        await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
-        await t.until(`innerWidth === ${width}`, 'the width')
-        await sleep(50)
-        const now = await seen(), at = `${what} at ${width}, ${theme}: ${JSON.stringify(now)}`
-        assert.deepEqual([now.name, now.page], [false, false], at)
-        if (width > 560) assert.equal(now.title, false, at)
-        if (width > 1150 && now.labels) assert.equal(now.search, true, `the labels go first: ${at}`)
-        if (width === 2400) assert.equal(now.labels, true, at)
-        if (width !== 2400 && width !== 1100) await t.shot(`fit-${what}-${theme}-${width}`)
+    // The page keeps the counters' labels by a stronger rule while no YOLO chip takes their room.
+    for (const yolo of ['yolo', '']) {
+      if (!yolo) agent(dir, (x) => { for (const k of x.tasks) { delete k.yolo; delete k.yolo_before } })
+      await t.until(`document.querySelector('#yolo-chip').hidden === ${!yolo}`, yolo || 'no YOLO')
+      for (const [what, text, hears] of [['nobody', 'Nobody', { bot: null }], ['bot', 'Orchestrator', { bot: bot('Orchestrator') }], ['long-bot', 'Release Managers', { bot: bot('Release Managers') }],
+        ['approvals-only', 'Orchestrator · approvals only', { bot: null, automation: 'Orchestrator' }], ['two', 'Orchestrator + Release Managers', { bot: bot('Release Managers'), automation: 'Orchestrator' }]]) {
+        await size(1500)
+        await t.evaluate(`window.__hears = ${JSON.stringify(hears)}; window.__orcaPost('agents', {})`)
+        await t.until(`document.querySelector('#orca-crew .orca-what').textContent === ${JSON.stringify(text)}`, text)
+        for (const width of [2400, 1678, 1500, 1200, 1100, 560]) for (const theme of ['light', 'dark']) {
+          await size(width)
+          await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+          await t.until(`innerWidth === ${width}`, 'the width')
+          await sleep(50)
+          const now = await seen(), at = `${what} at ${width}, ${theme}, ${yolo || 'no-yolo'}: ${JSON.stringify(now)}`
+          assert.deepEqual([now.name, now.page], [false, false], at)
+          if (width > 560) assert.equal(now.title, false, at)
+          if (width > 1150 && now.labels) assert.equal(now.search, true, `the labels go first: ${at}`)
+          if (width === 2400) assert.equal(now.labels, true, at)
+          if (width >= 1500) assert.equal(now.counters, true, `without their labels the counters fit: ${at}`)
+          if (width !== 2400 && width !== 1100) await t.shot(`fit-${what}${yolo ? '' : '-no-yolo'}-${theme}-${width}`, { x: 0, y: 0, width, height: 60, scale: 1 })
+        }
       }
     }
     // The closed search box opens to be written in, and stays open while it filters.
