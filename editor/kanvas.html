@@ -3804,7 +3804,7 @@ const unlink = (id, dep) => undoable(ops.removeDep(id, dep), `${id} no longer wa
 function stateMoves(t) {
   const to = (state) => () => moveTo(t, state);
   switch (vstate(t)) {
-    case "proposed": return [{ label: "Approve", icon: "check", run: () => undoable(orcaKanvasApproval([t.id], ops.state(t.id, seenOf(t), "todo")), moveWords(t.state, "todo")[0].replace("%", t.id)), to: "todo", primary: true },
+    case "proposed": return [{ label: "Approve", icon: "check", run: () => undoable(orcaKanvasApproval([t.id], ops.state(t.id, seenOf(t), "todo")), orcaKanvasThen([t], unmet, moveWords(t.state, "todo")[0].replace("%", t.id))), to: "todo", primary: true },
       ...(changeRequest(t) ? [] : [{ label: "Ask for changes", icon: "edit", run: () => askChanges(t), asks: true }]),
       { label: "Reject", icon: "trash", run: () => removeTask(t), danger: true, asks: true }];
     case "todo": return [{ label: "Start", icon: "play", run: to("doing"), to: "doing", primary: true }, ...orcaKanvasMoves(t)];
@@ -4341,14 +4341,14 @@ async function askChanges(t, text = "") {
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 function approveMany(tasks) {
-  return undoable(orcaKanvasApproval(tasks.map((t) => t.id), ops.approve(tasks.map(seenOf))), `Approved ${plural(tasks.length, "proposal")}`);
+  return undoable(orcaKanvasApproval(tasks.map((t) => t.id), ops.approve(tasks.map(seenOf))), orcaKanvasThen(tasks, unmet, `Approved ${plural(tasks.length, "proposal")}`));
 }
 
 // A whole column of proposals is approved only after a look at what it holds, beyond a handful.
 async function approveAll(tasks) {
   if (tasks.length > 5) {
     const ids = tasks.map((t) => t.id), shown = ids.length > 8 ? `${ids.slice(0, 6).join(", ")} and ${ids.length - 6} more` : andList(ids);
-    const data = await modal(`Approve ${plural(tasks.length, "proposal")}?`, h("p", {}, `${shown} move to To do, where agents can start them.`), { ok: `Approve ${tasks.length}` });
+    const data = await modal(`Approve ${plural(tasks.length, "proposal")}?`, h("p", {}, orcaKanvasThen(tasks, unmet, `${shown} move to To do, where agents can start them.`)), { ok: `Approve ${tasks.length}` });
     if (!data) return false;
   }
   return approveMany(tasks);

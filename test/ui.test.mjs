@@ -15,7 +15,7 @@ import * as main from '../worker.mjs'
 import { limited } from './limits.mjs'
 import { fakeTool, LOGIN, script } from './tools.mjs'
 import { limits } from '../models.mjs'
-import { registryOf } from '../approvals.mjs'
+import { io, registryOf } from '../approvals.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.dirname(here)
@@ -1404,6 +1404,78 @@ test('Start agent…: models that come late, a tool that fails, a model no longe
     await b.close()
     process.env.PATH = oldPath
     for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('An agent for each card: Approve says what starts and what waits, its Undo cancels it, and the cards show it', { skip, timeout: 60000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  agent(dir, (x) => { for (let n = 11; n < 17; n++) x.tasks.push({ id: `MP-${n}`, title: `Map sheet ${n}`, state: 'proposed', group: 'MP', deps: n === 16 ? ['MP-04'] : [], at: '2026-01-01T00:00:00Z', by: 'agent', desc: '', notes: [] }) })
+  const own = { id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }, workspaces = [own], started = []
+  const results = { 'workspace.list': () => ({ workspaces, truncated: false }), 'project.list': { projects: [{ id: 'app', name: 'trailhead-app', kind: 'git', path: '/srv/app', hostId: 'local', hidden: false }], truncated: false },
+    'agents.list': ({ workspaceId }) => ({ agents: [{ terminalId: `term_${workspaceId}`, title: null, agent: 'claude', state: 'working', stateStartedAt: 1 }] }), 'terminal.list': { terminals: [], truncated: false },
+    'workspace.create': (p) => { const id = `w${started.push(p)}`; workspaces.push({ id, kind: 'worktree', name: p.name, path: `/srv/code/${p.name}`, projectId: 'app', branch: p.name, hostId: 'local' }); return { workspaceId: id, terminalId: `term_${id}` } } }
+  const b = await browser(), delay = io.delayMs
+  let relay
+  io.delayMs = 1500
+  try {
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const t = tools(b), state = await openPlugin(b, dir, { results })
+    let n = 0
+    relay = setInterval(() => { for (; n < state.worker.posts.length; n++) t.evaluate(`window.__orcaPost?.(${JSON.stringify(state.worker.posts[n].event)}, {})`).catch(() => {}) }, 50) // what the worker posts reaches the page
+    const toast = (text) => t.until(`document.querySelector('#toasts').textContent.includes(${JSON.stringify(text)})`, text)
+    const approve = (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`).then(() => t.until(`document.querySelector('#panel .p-id, #panel').textContent.includes('${id}') && [...document.querySelectorAll('#panel .now-actions button')].some((x) => x.textContent === 'Approve')`, id))
+      .then(() => t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`))
+    const chip = (id, word) => t.until(`document.querySelector('.card[data-id="${id}"] .orca-chip')?.textContent === '${word}'`, `${id} ${word}`)
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    await t.click('#zoom-fit')
+
+    // Nobody works on it: as always.
+    await approve('MP-15')
+    await toast('Approved MP-15')
+    assert.doesNotMatch(await t.evaluate(`document.querySelector('#toasts').textContent`), /agent/i)
+
+    await state.worker.request('auto.set', { board: 'ws1', who: 'agent', project: 'app', agent: 'claude', limit: 2 }, { panel: 'boards' })
+    await sleep(300)
+    await approve('MP-14')
+    await toast('Approved MP-14. An agent starts in a few seconds.')
+    await chip('MP-14', 'Queued')
+    await t.evaluate(`[...document.querySelectorAll('.toast button')].at(-1).click()`) // Undo
+    await t.until(`!document.querySelector('.card[data-id="MP-14"] .orca-chip')`, 'no longer queued')
+    await sleep(1800)
+    assert.equal(started.length, 0)
+
+    await approve('MP-16')
+    await toast('Approved MP-16. An agent starts once MP-04 is done.')
+    if (shots) await t.shot('agent-per-card-toast')
+    // All the others at once, in the Board view, which asks first: it says it there too.
+    await t.evaluate(`[...document.querySelectorAll('header button, .seg button')].find((x) => x.textContent.trim() === 'Board').click()`)
+    await t.until(`[...document.querySelectorAll('button')].some((x) => x.textContent.trim() === 'Approve all')`, 'the column')
+    await t.evaluate(`[...document.querySelectorAll('button')].find((x) => x.textContent.trim() === 'Approve all').click()`)
+    await t.until(`document.querySelector('dialog[open]')?.textContent.includes('2 agents start in a few seconds; 2 wait for a place (2 at once); 2 wait for other cards.')`, 'the dialog says it')
+    if (shots) await t.shot('agent-per-card-approve-all')
+    await t.evaluate(`document.querySelector('dialog[open] button[value=ok]').click()`)
+    await toast('2 agents start in a few seconds')
+    await t.evaluate(`[...document.querySelectorAll('header button, .seg button')].find((x) => x.textContent.trim() === 'Graph').click()`)
+    await chip('MP-11', 'Working')
+    await chip('MP-13', 'Queued')
+    await sleep(1800)
+    assert.equal(started.length, 2)
+    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="MP-13"] .orca-chip').title`), 'claude starts here by itself: it waits for a place: 2 at once')
+    if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
+      await b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+      await sleep(300)
+      await t.shot(`agent-per-card-${theme}-${width}`)
+    }
+    assert.deepEqual([state.problems, state.refused], [[], []])
+    await state.worker.deactivate()
+  } finally {
+    clearInterval(relay)
+    io.delayMs = delay
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

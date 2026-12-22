@@ -37,11 +37,15 @@ export const PATCHES = [
   ['const serveHint = (lead) => [lead, h("code", {}, "kanvas serve"), " in the project folder, or ",\n  h("code", {}, "python .agents/skills/kanvas/kanvas.py serve"), " if the command is not installed."];',
     'const serveHint = (lead) => ["Close this tab and open Kanvas again from Orca\'s status bar."];'],
   // Explicit approvals (the Approve button and A key; Approve all / Approve N): their change carries the task ids,
-  // and the save sends them in a header so the worker can tell an approval from any other write. Drag, "Move to",
-  // undo/redo, YOLO, imports and agent writes carry none. Only used when agent approvals are configured.
+  // and the save sends them in a header so the worker can tell an approval from any other write. Their words also say
+  // what the approval starts by itself on this board (orcaKanvasThen). Drag, "Move to",
+  // undo/redo, YOLO, imports and agent writes carry none. Only used where
+  // somebody works on the board (the Kanvas panel) or agent approvals are configured.
   ['{ label: "Approve", icon: "check", run: to("todo"), to: "todo", primary: true }',
-    '{ label: "Approve", icon: "check", run: () => undoable(orcaKanvasApproval([t.id], ops.state(t.id, seenOf(t), "todo")), moveWords(t.state, "todo")[0].replace("%", t.id)), to: "todo", primary: true }'],
-  ['return undoable(ops.approve(tasks.map(seenOf)), ', 'return undoable(orcaKanvasApproval(tasks.map((t) => t.id), ops.approve(tasks.map(seenOf))), '],
+    '{ label: "Approve", icon: "check", run: () => undoable(orcaKanvasApproval([t.id], ops.state(t.id, seenOf(t), "todo")), orcaKanvasThen([t], unmet, moveWords(t.state, "todo")[0].replace("%", t.id))), to: "todo", primary: true }'],
+  ['return undoable(ops.approve(tasks.map(seenOf)), `Approved ${plural(tasks.length, "proposal")}`);',
+    'return undoable(orcaKanvasApproval(tasks.map((t) => t.id), ops.approve(tasks.map(seenOf))), orcaKanvasThen(tasks, unmet, `Approved ${plural(tasks.length, "proposal")}`));'],
+  ['`${shown} move to To do, where agents can start them.`', 'orcaKanvasThen(tasks, unmet, `${shown} move to To do, where agents can start them.`)'],
   ['headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}),',
     'headers: Object.assign({ "Content-Type": "application/json" }, etag ? { "If-Match": etag } : {}, fn.orcaKanvasApprove ? { "X-Kanvas-Approve": fn.orcaKanvasApprove.join(" ") } : {}),'],
   // Board selector: the page's own board menu, with the Kanvas boards of Orca (bridge.js) as its open boards. A

@@ -21,7 +21,7 @@ test('first run: no board anywhere, the panel makes the first one and lists it; 
       'statusBar.update': { ok: true },
     } }) }))
     const via = (name) => (input) => worker.request(name, input, { panel: 'boards' })
-    const names = ['boards.list', 'board.destinations', 'approvals.status', 'board.open', 'board.create']
+    const names = ['boards.list', 'board.destinations', 'approvals.status', 'auto.boards', 'board.open', 'board.create']
     const p = await mount(panel, { host: mockHost({ requests: Object.fromEntries(names.map((n) => [n, via(n)])) }) })
     await p.settled()
     const drawn = () => JSON.stringify(p.tree())

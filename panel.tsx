@@ -1,13 +1,19 @@
 // Kanvas for Orca, the sidebar panel: the Kanvas boards in Orca, "New board" (also the way to make the first one,
-// before any board or launcher exists), and whether agent approvals are on. No build step: Orca compiles it.
+// before any board or launcher exists), who works on each board, and whether agent approvals are on. No build step: Orca
+// compiles it.
 import {
-  atom, Badge, Button, Code, EmptyState, Field, Heading, IconButton, Input, List, ListItem, plugin, read, Row,
+  atom, Badge, Button, Code, EmptyState, Field, Heading, IconButton, Input, List, ListItem, plugin, RadioGroup, read, Row,
   Select, Separator, set, Stack, Text, type PanelContext,
 } from 'orca'
 
 type Board = { name: string; title: string; detail: string }
 type Dest = { workspace: string; label: string; path: string; existing: string | null }
 type Approvals = { state: 'off' | 'on' | 'paused' | 'invalid'; config: string; error: string | null; boards: string[]; receiver: string }
+/** Who works on a board, and how that goes (auto.mjs). */
+type Settings = { who: 'nobody' | 'agent'; paused: boolean; project: string | null; agent: string | null; model: string; effort: string; limit: number }
+type Crew = { board: string; title: string; detail: string; automation: boolean; settings: Settings; hold: string | null; cards: { id: string; state: string; agent: string | null; why: string | null }[] }
+type Choices = { projects: { id: string; name: string }[]; project: string | null; agents: { id: string; name: string }[]; agent: string | null; why: string | null; models: Record<string, unknown> }
+type Models = { models: { id: string; name: string; efforts: string[]; aka: string[] }[]; default: string | null; error?: string }
 
 const boards = atom<Board[] | null>(null)
 const dests = atom<Dest[]>([])
@@ -16,6 +22,12 @@ const title = atom('')
 const dest = atom('')
 const busy = atom(false)
 const problem = atom<string | null>(null)
+const crews = atom<Crew[]>([])
+const crewBoard = atom('')
+const choices = atom<{ board: string; is: Choices } | null>(null)
+const models = atom<Record<string, Models>>({})
+const other = atom<string | null>(null) // a model being written by hand
+const crewProblem = atom<string | null>(null)
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -31,6 +43,7 @@ async function refresh(): Promise<void> {
     set(status, approvals)
     if (!free.some((d) => d.workspace === read(dest))) set(dest, free[0]?.workspace ?? '')
     set(problem, null)
+    await crew()
   } catch (e) {
     set(problem, message(e))
   }
@@ -54,8 +67,109 @@ async function create(): Promise<void> {
   }
 }
 
-export function setup(_ctx: PanelContext): void {
+export function setup(ctx: PanelContext): void {
   void refresh()
+  ctx.subscriptions.push(plugin.on('agents', () => { void crew() }))
+}
+
+const chosenCrew = () => read(crews).find((c) => c.board === read(crewBoard)) ?? read(crews)[0]
+
+async function crew(): Promise<void> {
+  try {
+    set(crews, (await plugin.request('auto.boards', {})) as unknown as Crew[])
+    if (chosenCrew()?.settings.who === 'agent') await choose()
+  } catch (e) { set(crewProblem, message(e)) }
+}
+
+/** What an agent for each card can be: the projects, the agents, and the models of the one chosen. */
+async function choose(): Promise<Choices | null> {
+  const c = chosenCrew()
+  if (!c) return null
+  if (read(choices)?.board !== c.board) set(choices, { board: c.board, is: (await plugin.request('auto.choices', { board: c.board })) as unknown as Choices })
+  const { is } = read(choices)!, agent = c.settings.agent ?? is.agent
+  if (agent && is.models[agent] && !read(models)[agent]) {
+    void plugin.request('agent.models', { agent }).then((m) => m as unknown as Models, (e) => ({ models: [], default: null, error: message(e) }))
+      .then((m) => set(models, { ...read(models), [agent]: m }))
+  }
+  return is
+}
+
+async function change(settings: Partial<Settings>): Promise<void> {
+  const c = chosenCrew()
+  if (!c) return
+  try {
+    if (settings.who === 'agent' && !c.settings.agent) {
+      const is = await choose()
+      if (!is?.agent) throw new Error(is?.why ?? 'Orca found no agent on this computer')
+      settings = { ...settings, agent: is.agent, project: is.project }
+    }
+    await plugin.request('auto.set', { board: c.board, ...settings })
+    set(crewProblem, null)
+    set(other, null)
+  } catch (e) { set(crewProblem, message(e)) }
+  await crew()
+}
+
+/** The value of the option that chooses nothing: Orca takes no empty one, and no project, model or effort is called this. */
+const NONE = '-'
+const some = (v: string) => (v === NONE ? '' : v)
+const WORDS: Record<string, string> = { queued: 'Queued', starting: 'Starting', working: 'Working', waiting: 'Waiting for you', blocked: 'Waiting for you', open: 'Open', unknown: 'Unknown', stopped: 'Not started', failed: 'Not started', lost: 'Not started' }
+
+function AgentPerCard({ settings: s }: { settings: Settings }) {
+  const is = read(choices)?.is, agent = s.agent ?? ''
+  if (!is) return null
+  const known = read(models)[agent], all = known?.models ?? [], model = all.find((m) => m.id === s.model || m.aka.includes(s.model))
+  const efforts = [...new Set([...(model?.efforts ?? []), ...(s.effort ? [s.effort] : [])])]
+  const named = (list: { id: string; name: string }[], id: string) => (!id || list.some((x) => x.id === id) ? list : [...list, { id, name: id }]).map((x) => ({ value: x.id, label: x.name }))
+  const written = read(other)
+  return (
+    <Stack gap="sm">
+      <Select label="Project" value={s.project ?? NONE} options={[{ value: NONE, label: "Only the card's Repo: line" }, ...is.projects.map((p) => ({ value: p.id, label: p.name })), ...(s.project && !is.projects.some((p) => p.id === s.project) ? [{ value: s.project, label: 'A project that is gone' }] : [])]} onChange={(v) => change({ project: some(v) || null })} />
+      <Select label="Agent" value={agent || undefined} options={named(is.agents, agent)} onChange={(v) => change({ agent: v, model: '', effort: '' })} />
+      {is.why ? <Text tone="warning" size="xs">{is.why}</Text> : null}
+      {is.models[agent] ? (
+        <Select label="Model" value={written === null ? model?.id ?? (s.model || NONE) : 'other…'} options={[{ value: NONE, label: known?.default ? `Default (${known.default})` : 'Default' }, ...named(all, model?.id ?? s.model), { value: 'other…', label: 'Other…' }]}
+          onChange={(v) => (v === 'other…' ? set(other, '') : change({ model: some(v), effort: '' }))} />
+      ) : null}
+      {written === null ? null : (
+        <Row gap="xs" align="end">
+          <Input label="Model name or id" value={written} maxLength={128} onChange={(v) => set(other, v)} onSubmit={(v) => change({ model: v.trim(), effort: '' })} />
+          <Button size="sm" disabled={!written.trim()} onPress={() => change({ model: written.trim(), effort: '' })}>Use</Button>
+        </Row>
+      )}
+      {known?.error ? <Text muted size="xs">{`No list of models: ${known.error}`}</Text> : null}
+      {s.model && efforts.length ? <Select label="Effort" value={s.effort || NONE} options={[{ value: NONE, label: 'Default' }, ...efforts.map((e) => ({ value: e, label: e }))]} onChange={(v) => change({ effort: some(v) })} /> : null}
+      <Select label="Agents at once" value={String(s.limit)} options={Array.from({ length: 10 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))} onChange={(v) => change({ limit: Number(v) })} />
+    </Stack>
+  )
+}
+
+function WhoWorks() {
+  const all = read(crews), c = chosenCrew()
+  if (!c) return null
+  const s = c.settings
+  return (
+    <Stack gap="sm">
+      <Text weight="medium">Who works on this board</Text>
+      {all.length > 1 ? <Select label="Board" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => { set(crewBoard, v); set(other, null); void crew() }} /> : null}
+      {read(crewProblem) ? <Text tone="danger" size="sm">{read(crewProblem)}</Text> : null}
+      {c.automation ? <Text muted size="xs">Approving here starts the Orca automation that approvals.json names for this board. To choose somebody here instead, take the board out of that file.</Text> : (
+        <RadioGroup label="Who works on this board" labelHidden value={s.who} onChange={(v) => change({ who: v as Settings['who'] })} options={[
+          { value: 'nobody', label: 'Nobody', description: 'Approving only approves. Start agent… is always there.' },
+          { value: 'agent', label: 'An agent for each card', description: 'It starts when you approve the card here, and the cards it waits for are done.' },
+        ]} />
+      )}
+      {c.automation || s.who === 'nobody' ? null : (
+        <Stack gap="sm">
+          <AgentPerCard settings={s} />
+          {c.hold ? <Text tone="warning" size="xs">{`Nothing starts now: ${c.hold}.`}</Text> : null}
+          <Row><Button size="sm" variant="outline" onPress={() => change({ paused: !s.paused })}>{s.paused ? 'Resume' : 'Pause'}</Button></Row>
+          <Text muted size="xs">Only an Approve in the editor counts, from now on. If you pause, agents already working go on and the cards approved wait here. If you choose somebody else, agents already working go on too, and the cards that wait stay in To do with nobody.</Text>
+        </Stack>
+      )}
+      {c.cards.length ? <List label="Agents on this board">{c.cards.map((x) => <ListItem key={x.id} title={`${x.id} · ${WORDS[x.state] ?? x.state}`} description={[x.agent, x.why].filter(Boolean).join(': ')} />)}</List> : null}
+    </Stack>
+  )
 }
 
 function NewBoard() {
@@ -124,6 +238,8 @@ export default function Panel() {
       <Field label="New board">
         <NewBoard />
       </Field>
+      {read(crews).length ? <Separator /> : null}
+      <WhoWorks />
       <Separator />
       <AgentApprovals />
     </Stack>

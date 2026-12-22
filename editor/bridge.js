@@ -148,6 +148,19 @@
   // replays it on a 409), so the ids travel with every attempt of that save and with no other one.
   page.orcaKanvasApproval = (ids, fn) => Object.assign((b) => fn(b), { orcaKanvasApprove: ids })
 
+  // Where an agent starts on each card a person approves (the Kanvas panel), what is about to happen goes with the words of
+  // that Approve, whose Undo is there. `unmet` is the page's own: the dependencies of a card that are not done.
+  page.orcaKanvasThen = (/** @type {any[]} */ tasks, /** @type {(t: any) => string[]} */ unmet, /** @type {string} */ said) => {
+    const now = agents?.auto
+    if (!now) return said
+    const agentsStart = (n) => (n === 1 ? '1 agent starts' : `${n} agents start`), wait = (n, what) => n > 0 && `${n} ${n === 1 ? 'waits' : 'wait'} for ${what}`
+    const blocked = tasks.filter((t) => unmet(t).length).length, first = Math.min(tasks.length - blocked, now.free), [t] = tasks
+    const then = now.hold ? `No agent starts yet: ${now.hold}`
+      : tasks.length > 1 ? [first && `${agentsStart(first)} in a few seconds`, wait(tasks.length - blocked - first, `a place (${now.limit} at once)`), wait(blocked, 'other cards')].filter(Boolean).join('; ')
+      : blocked ? `An agent starts once ${unmet(t).join(', ')} ${unmet(t).length > 1 ? 'are' : 'is'} done` : first ? 'An agent starts in a few seconds' : `An agent starts when there is a place: ${now.limit} at once`
+    return `${said.replace(/\.$/, '')}. ${then}.`
+  }
+
   // The board selector is the page's own board menu (the title in the header), with the boards of Orca under
   // "Open boards". "Open Kanvas" opens it: as this tab opens, or later through the worker's post.
   page.orcaKanvasHere = () => workspace || ''
@@ -206,7 +219,7 @@
   // Orca tells it; nothing of this is in kanvas.json.
   /** @type {null | Record<string, any>} */
   let agents = null // until the worker says
-  const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started' }
+  const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started', queued: 'Queued', stopped: 'Not started' }
   const agentSays = (/** @type {any} */ a) => ({
     starting: 'is starting: Orca is making its workspace or running the project\'s setup',
     working: 'is working',
@@ -219,6 +232,8 @@
     removed: `is gone: its workspace ${a.name} no longer exists`,
     failed: `did not start: ${a.error}`,
     lost: 'did not start: Orca has no workspace for it',
+    queued: `starts here by itself: ${a.why}`,
+    stopped: `did not start by itself: ${a.why}`,
   })[a.state]
   // One that is gone says nothing on a card that is done.
   const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
@@ -258,7 +273,7 @@
   page.orcaKanvasCard = (t) => {
     const { h } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
     return [
-      a && own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), WORDS[a.state])),
+      a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), WORDS[a.state]) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), WORDS[a.state]))),
       pr && own(h('a', { class: 'orca-chip', tabindex: -1, draggable: 'false', href: pr.href, title: pr.href, 'aria-label': pr.says }, `${pr.label}${more.length ? ` +${more.length}` : ''}`)),
     ]
   }
@@ -269,8 +284,8 @@
     const { h } = kanvas(), a = agentOf(t), list = requests(t)
     if (!a && !list.length) return null
     return h('div', { class: 'orca-links' },
-      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent}${a.model ? ` (${a.model})` : ''} in ${a.project} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
-        ['starting', 'removed', 'lost'].includes(a.state) ? null : h('button', { type: 'button', onclick: () => goTo(t) }, a.terminal ? 'Go to terminal' : 'Open workspace')),
+      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent}${a.model ? ` (${a.model})` : ''}${a.project ? ` in ${a.project}` : ''} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
+        a.why || ['starting', 'removed', 'lost'].includes(a.state) ? null : h('button', { type: 'button', onclick: () => goTo(t) }, a.terminal ? 'Go to terminal' : 'Open workspace')),
       list.map((r) => h('div', {}, h('a', { href: r.href, 'aria-label': r.says }, r.label), h('span', { class: 'grow' }, new URL(r.href).host))))
   }
 
@@ -460,7 +475,7 @@
     if (document.querySelector('.board-title')) kanvas()?.render()
   }
   orca.plugin.on?.('agents', () => { if (workspace) showAgents() })
-  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || Object.values(agents).some((a) => a.live))) showAgents() }, 5000)
+  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || agents.auto || Object.values(agents).some((a) => a.live))) showAgents() }, 5000)
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
 .orca-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; line-height: 16px; white-space: nowrap; text-decoration: none; }
 .card-foot:has(.orca-chip) { gap: 6px; }
@@ -468,7 +483,7 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-working { border-color: var(--doing); }
 .orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
 .orca-done { border-color: var(--done); }
-.orca-closed, .orca-removed, .orca-failed, .orca-lost { border-style: dashed; color: var(--muted); }
+.orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .orca-links > div { display: flex; align-items: center; gap: 8px; }
 .orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }

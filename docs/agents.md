@@ -1,7 +1,8 @@
 # Agents and Kanvas for Orca
 
-Kanvas for Orca shows the board; agents work on it through the Kanvas CLI. This guide covers the everyday flow, and
-the optional **agent approvals**, which let an approval in the board start an Orca automation of yours.
+Kanvas for Orca shows the board; agents work on it through the Kanvas CLI. This guide covers the everyday flow, **who
+works on a board** (nobody, or an agent for each card you approve), and the optional **agent approvals**, which let an
+approval start an Orca automation of yours.
 
 ## 1. Agents on the board (no configuration)
 
@@ -190,7 +191,48 @@ export KANVAS_BOARD="$(git worktree list --porcelain | sed -n '1s/^worktree //p'
 
 Nothing is written in your worktrees: no copy of the board, no link.
 
-## 2. Agent approvals (optional, off by default)
+## 2. Who works on a board (nobody by default)
+
+In the **Kanvas** panel, each board has one setting, **Who works on this board**:
+
+- **Nobody**: approving a card only approves it. **Start agent…** is always there.
+- **An agent for each card**: when you approve a card in the editor, an agent starts on it, as if you had pressed **Start
+  agent…** with the choices of the panel and the prompt that dialog proposes. Everything said above about that agent holds.
+
+A board that your `approvals.json` gives to [an automation](#3-agent-approvals-optional-off-by-default) uses only that one.
+The panel says so, and does not offer another way.
+
+### An agent for each card
+
+You choose in the panel:
+
+- **Project**: where the work is. A `Repo: <project name in Orca>` line in a card goes first, as in the dialog. If that line
+  names no project or several, or there is neither line nor project, nothing starts, and the card and the panel say why.
+- **Agent**, **Model** and **Effort**: as in the dialog.
+- **Agents at once**: 2, unless you choose another number, up to 10.
+
+What starts one, and what does not:
+
+- Only an approval you give in the editor: the **Approve** button, `A`, **Approve all**. Never a card moved by the CLI, an
+  agent, a change of the file or YOLO, nor one you drag to **To do**. Cards approved before you chose this are left alone.
+- The page says what will start when you approve, with **Undo**. The start waits 8 seconds, and Undo in time cancels it.
+- A card that waits for others starts once they are done. One whose title or description changed after you approved it does
+  not start: approve it again. Neither does one deleted, or no longer in **To do**.
+- When there is no place, the cards wait in the order you approved them. An agent has a place from its start and while it
+  works, waits for you, or Orca cannot say how it is. It leaves it when it finishes its turn, when its terminal is closed,
+  or if it could not start. Agents you start yourself on the board's cards take a place too, but you can always start one.
+- If an agent cannot start, the card and the panel say why, and it is not tried again by itself: approve the card again, or
+  use **Start agent…**.
+- If Orca or the plugin restarts, the cards that wait go on waiting, and none starts twice.
+
+**Pause** starts nothing more until **Resume**; the cards you approve meanwhile wait. If you go back to **Nobody**, the cards
+that wait stay in **To do**, and nothing starts on them. In both cases, agents already working go on: close their terminals
+if you want them to stop.
+
+This is kept in the plugin's storage on this computer. Nothing in a repository, a board or a card can turn it on, raise the
+limit, or choose the agent or its model; only the panel can.
+
+## 3. Agent approvals (optional, off by default)
 
 With agent approvals on for a board, approving a proposed card in Kanvas for Orca can start an **Orca automation you
 choose**, so an agent picks the work up without you starting it by hand.
