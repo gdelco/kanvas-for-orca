@@ -310,19 +310,27 @@
   // The choices of that dialog, as Orca's own composer has them: quiet buttons, each with the page's menu.
   const FOLDER = '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/>'
   const readable = (x) => (x === 'xhigh' ? 'XHigh' : x[0].toUpperCase() + x.slice(1))
+  // Keeps a menu inside the window once it has what goes in it: over its button when it does not fit under it.
+  function place(/** @type {HTMLElement} */ menu, /** @type {HTMLElement} */ btn) {
+    const at = btn.getBoundingClientRect()
+    menu.style.left = `${Math.max(4, Math.min(at.left, innerWidth - menu.offsetWidth - 4))}px`
+    if (at.bottom + 6 + menu.offsetHeight > innerHeight - 4) menu.style.top = `${Math.max(4, at.top - 6 - menu.offsetHeight)}px`
+  }
+  // Ready to choose in it: written in its search box, or on the choice it has, which is in sight.
+  function settle(/** @type {HTMLElement} */ menu, /** @type {HTMLElement} */ btn) {
+    // What comes late into this one, or changes with what is chosen or searched in it, moves nothing.
+    if (menu.querySelector('.orca-models')) Object.assign(menu.style, { width: `${menu.offsetWidth}px`, height: `${menu.offsetHeight}px` })
+    place(menu, btn)
+    const chosen = /** @type {HTMLElement | null} */ (menu.querySelector('[aria-checked=true]')), first = menu.querySelector('input') ?? chosen
+    first?.focus({ preventScroll: true })
+    chosen?.scrollIntoView({ block: 'nearest' })
+  }
   function pill(name, items) {
     const { h, icon, dropdown } = kanvas()
     const btn = h('button', { type: 'button', class: 'orca-pill', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => {
       dropdown(btn, items().map((x) => (x?.checked == null ? x : { ...x, icon: 'check' })), { cls: 'orca-menu', label: name })
-      const menu = /** @type {HTMLElement} */ (document.querySelector('.orca-menu')), at = btn.getBoundingClientRect()
-      if (!menu) return // this press closed it
-      // What comes late into this one, or changes with what is chosen in it, moves nothing.
-      if (menu.querySelector('.orca-models')) Object.assign(menu.style, { width: `${menu.offsetWidth}px`, height: `${menu.offsetHeight}px` })
-      if (at.bottom + 6 + menu.offsetHeight > innerHeight - 4) menu.style.top = `${Math.max(4, at.top - 6 - menu.offsetHeight)}px`
-      const chosen = /** @type {HTMLElement | null} */ (menu.querySelector('[aria-checked=true]'))
-      const first = menu.querySelector('input') ?? chosen
-      first?.focus({ preventScroll: true })
-      chosen?.scrollIntoView({ block: 'nearest' })
+      const menu = /** @type {HTMLElement | null} */ (document.querySelector('.orca-menu'))
+      if (menu) settle(menu, btn) // or this press closed it
     } })
     btn.says = (what, more, mark) => {
       btn.setAttribute('aria-label', `${name}: ${[what, more].filter(Boolean).join(' ')}`)
@@ -330,12 +338,19 @@
     }
     return btn
   }
-  // The box that searches a list: what does not match is hidden, and disabled so the arrows pass over it.
+  // The box that searches a list, whatever the case and the accents: what does not match is hidden, and disabled so the
+  // arrows pass over it.
+  const plain = (/** @type {string} */ x) => x.normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase()
   function search(what, list = '.orca-menu') {
-    const { h } = kanvas()
+    const { h } = kanvas(), none = h('div', { class: 'ctx-head', role: 'status' }, `No ${what} match`)
     const buttons = (e) => [...e.target.closest('.orca-menu').querySelectorAll(`${list} button`)]
     return h('input', { type: 'search', placeholder: `Search ${what}`, 'aria-label': `Search ${what}`, spellcheck: 'false',
-      oninput: (e) => { for (const x of buttons(e)) x.hidden = x.disabled = !(x.dataset.find ?? x.textContent).toLowerCase().includes(e.target.value.trim().toLowerCase()) },
+      oninput: (e) => {
+        const all = buttons(e)
+        for (const x of all) x.hidden = x.disabled = !plain(x.dataset.find ?? x.textContent).includes(plain(e.target.value))
+        if (all.every((x) => x.disabled)) all.at(-1)?.after(none)
+        else none.remove()
+      },
       onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); buttons(e).find((x) => (e.target.value.trim() ? !x.disabled : x.getAttribute('aria-checked') === 'true'))?.click() } } })
   }
   const choices = (what, items) => (items.length < 9 ? items : [{ node: search(what) }, ...items])
@@ -523,15 +538,19 @@
     const its = h('div', { class: 'orca-chat' }), which = automation ? 'Chat for the rest' : 'Chat'
     const chats = (/** @type {any} */ { chats: open, chat, closed }) => {
       const all = [{ id: null, title: 'A new chat for this board' }, ...open], now = all.find((c) => c.id === chat)
-      const list = h('div', { class: 'orca-chats', role: 'group', 'aria-label': which, hidden: true }, all.map((c) => { const b = choice(c === now, () => pick(bot, c), h('span', { class: 'orca-what' }, c.title)); b.title = c.title; return b }))
-      const more = h('button', { type: 'button', 'aria-expanded': 'false', title: now.title, onclick: () => {
-        list.hidden = !list.hidden
-        more.setAttribute('aria-expanded', String(!list.hidden))
-        if (!list.hidden) list.querySelector('[aria-checked=true]').focus()
+      const item = (/** @type {any} */ c) => { const b = choice(c === now, () => pick(bot, c), h('span', { class: 'orca-what' }, c.title)); b.title = c.title; return b }
+      // The chats take the place of the bots, as Start agent… lists its models: a new one and Home stay out of what is searched.
+      const more = h('button', { type: 'button', 'aria-haspopup': 'menu', title: now.title, onclick: () => {
+        const menu = its.closest('.orca-menu'), [fixed, rest] = [all.filter((c) => !c.id || c.id === 'home'), all.filter((c) => c.id && c.id !== 'home')]
+        menu.setAttribute('aria-label', which)
+        menu.replaceChildren(...(rest.length ? [search('chats', '.orca-models'), h('div', { class: 'orca-models', role: 'group', 'aria-label': which }, rest.map(item)), h('div', { class: 'sep', role: 'separator' })] : []), ...fixed.map(item))
+        settle(menu, btn)
       } }, icon('chevron'), h('span', { class: 'lbl' }, h('span', { class: 'orca-what' }, `${which}: ${now.title}`)))
-      its.replaceChildren(more, ...(closed ? [h('div', { class: 'ctx-head' }, 'The chat it had was closed. The next message starts a new one.')] : []), list)
+      its.replaceChildren(more, ...(closed ? [h('div', { class: 'ctx-head' }, 'The chat it had was closed. The next message starts a new one.')] : []))
+      fit()
     }
-    const draw = (/** @type {any[]} */ list, /** @type {string} */ says) => box.replaceChildren(...[null, ...list].flatMap((b) => [choice(b?.id === bot?.id, () => pick(b), b?.name ?? 'Nobody', b?.paused && h('small', {}, 'paused')), b && b.id === bot?.id && its]).filter(Boolean), says && h('div', { class: 'ctx-head', role: 'status' }, says))
+    const fit = () => { const menu = box.closest('.orca-menu'); if (menu) place(menu, btn) } // it grew
+    const draw = (/** @type {any[]} */ list, /** @type {string} */ says) => { box.replaceChildren(...[null, ...list].flatMap((b) => [choice(b?.id === bot?.id, () => pick(b), b?.name ?? 'Nobody', b?.paused && h('small', {}, 'paused')), b && b.id === bot?.id && its]).filter(Boolean), says && h('div', { class: 'ctx-head', role: 'status' }, says)); fit() }
     draw([], 'Asking Orca for your bots…')
     dropdown(btn, [{ head: automation ? `${automation} hears what you approve here, through an Orca automation. Who hears the rest: ${REST}?` : 'Who hears what you do here: what you approve, reply, send back and write' }, { node: box }], { cls: 'orca-menu', label: 'Who hears what you do here' })
     if (bot) ask('bots.chats', {}).then(chats, (e) => its.replaceChildren(h('div', { class: 'ctx-head' }, `Orca did not list its chats: ${e.message}`)))
@@ -578,12 +597,11 @@ header.top > .brand { flex-shrink: 50; min-width: 90px; }
 @media (max-width: 640px), (pointer: coarse) { #orca-crew { height: 40px; padding: 0 4px; } }
 @media (max-width: 640px) { .brand { flex-basis: auto; } #orca-crew .orca-what > * { display: block; font-size: 11px; line-height: 1.2; } #orca-crew i { display: none; } }
 .toast .msg:has(.link) { -webkit-line-clamp: 4; }
-.orca-bots, .orca-chats:not([hidden]) { display: flex; flex-direction: column; }
+.orca-bots { display: flex; flex-direction: column; }
 .orca-chat { width: 0; min-width: 100%; }
 .ctx-menu .orca-chat :is(button, .ctx-head) { padding-left: 22px; }
 .ctx-menu .orca-chat > button { color: var(--muted); }
-.orca-chats { max-height: 220px; margin-left: 14px; overflow-y: auto; border-left: 1px solid var(--border); }
-.ctx-menu .orca-chats button { padding-left: 9px; }
+.orca-chat .icon { transform: rotate(-90deg); }
 .orca-done { border-color: var(--done); }
 .orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-unsent, .orca-sent { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
@@ -609,14 +627,14 @@ dialog.dlg:has(.orca-ask) { width: min(640px, calc(100vw - 32px)); border-radius
 .dlg .orca-other:focus { background: var(--surface-2); outline: none; }
 .dlg-actions:has(> p) { align-items: center; margin: 0; }
 .dlg-actions > p { flex: 1; font-size: 12px; }
-.ctx-menu.orca-menu { min-width: 180px; max-width: min(420px, calc(100vw - 8px)); max-height: min(440px, calc(100vh - 8px)); overflow-y: auto; border-radius: 10px; }
+.ctx-menu.orca-menu { min-width: 180px; max-width: min(420px, calc(100vw - 8px)); max-height: min(440px, calc(100vh - 8px)); overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; }
 .orca-menu button { flex: none; flex-direction: row-reverse; border-radius: 6px; }
 .ctx-menu.orca-menu button:enabled:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--text) 9%, transparent); outline: none; }
 .orca-menu [aria-checked=false] > .icon { visibility: hidden; }
 .orca-menu .lbl { display: flex; align-items: baseline; gap: 16px; }
 .ctx-menu.orca-menu .lbl small { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); }
 .orca-menu .ctx-head { max-width: 300px; overflow-wrap: anywhere; }
-.orca-models { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 60px; overflow-y: auto; }
+.orca-models { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 60px; overflow-y: auto; overscroll-behavior: contain; }
 .orca-menu[style*=height] > .orca-models { flex-grow: 1; }
 .orca-menu:not([style*=height]) > .orca-models:has([role=status]) { min-width: 300px; min-height: 190px; }
 .orca-menu:has(> .orca-models) { overflow: hidden; }

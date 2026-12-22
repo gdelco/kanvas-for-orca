@@ -45,12 +45,12 @@ const propose = (group, title) => (b) => {
   b.tasks.push({ id: `${group}-${String(n).padStart(2, '0')}`, title, state: 'proposed', group, at: new Date().toISOString().slice(0, 19) + 'Z', by: 'claude' })
 }
 
-async function browser() {
+async function browser({ bars = false } = {}) {
   const profile = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-profile-'))
   const proc = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
     '--window-size=1600,1000',
     // Headless Chromium reports a device without hover; Orca's desktop window has a mouse.
-    '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4', '--force-device-scale-factor=1', '--hide-scrollbars', '--force-color-profile=srgb', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
+    '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4', '--force-device-scale-factor=1', ...(bars ? [] : ['--hide-scrollbars']), '--force-color-profile=srgb', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] })
   const ws = await new Promise((resolve, reject) => {
     let err = ''
     proc.stderr.on('data', (d) => { err += d; const m = /DevTools listening on (ws:\S+)/.exec(err); if (m) resolve(m[1]) })
@@ -1643,19 +1643,19 @@ esac
   }
 })
 
-test("The bot's chat, under it in the header's list: which one hears, and another with a click", { skip, timeout: 90000 }, async () => {
+test("The bot's chat, under it in the header's list: which one hears, and another one, searched among many", { skip, timeout: 120000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-')), oldPath = process.env.PATH, was = { ...io }
   const sent = path.join(bin, 'sent'), config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
   writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
   const LONG = 'Trail closures after the storm, with the detours that the rangers agreed on and the signs that are still to be printed'
-  const chats = [{ id: 'c-1', title: 'Spring release' }, { id: 'c-home', title: null, home: true }, { id: 'c-2', title: LONG }, ...Array.from({ length: 30 }, (_, i) => ({ id: `c-${i + 3}`, title: `Field notes, week ${30 - i}` }))]
+  const chats = [{ id: 'c-1', title: 'Spring release' }, { id: 'c-home', title: null, home: true }, { id: 'c-2', title: LONG }, { id: 'c-3', title: 'Señales y Refugios' }, ...Array.from({ length: 29 }, (_, i) => ({ id: `c-${i + 4}`, title: `Field notes, week ${29 - i}` }))]
   const says = (list) => writeFileSync(path.join(bin, 'chats'), JSON.stringify({ ok: true, result: { bot: 'Marta', chats: list.map((c) => ({ home: false, closed: false, lastAsked: 'words of a chat', ...c })) } }))
   says(chats)
   for (const name of ['orca', 'orca-ide']) {
     writeFileSync(path.join(bin, name), `#!/bin/sh
 case "$1 $2" in
-  "bot list") echo '{"ok":true,"result":{"bots":[{"id":"b-1","name":"Marta"},{"id":"b-2","name":"Otis"}]}}' ;;
+  "bot list") echo '{"ok":true,"result":{"bots":[{"id":"b-1","name":"Marta"},{"id":"b-2","name":"Otis"}${[...'ACDEFGHI'].map((x) => `,{"id":"b-${x}","name":"Bot ${x}"}`).join('')}]}}' ;;
   "bot chats") cat "${bin}/chats" ;;
   "automations show") echo '{"ok":true,"result":{"automation":{"bot":{"botId":"b-2"}}}}' ;;
   *) printf '%s ' "$@" | grep -o -- '--chat=[^ ]*' >> "${sent}" || echo none >> "${sent}"; echo '{"ok":true,"result":{"message":{"id":"msg_1","to_handle":"orca_session_id:c-new"}}}' ;;
@@ -1663,12 +1663,12 @@ esac
 `)
     chmodSync(path.join(bin, name), 0o755)
   }
-  const b = await browser()
+  const b = await browser({ bars: true })
   let page
   Object.assign(io, { delayMs: 200 })
   process.env.PATH = `${bin}${path.delimiter}${oldPath}`
   try {
-    const size = (width) => b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const size = (width, height = 1000) => b.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
     await size(1500)
     const t = tools(b), state = await openPlugin(b, dir)
     page = crewTools(t, state)
@@ -1679,41 +1679,108 @@ esac
       await sleep(400) // as a person: the page ignores a press this soon after its menu closed
       await t.click('#orca-crew')
       await t.until(`${row}?.textContent === ${JSON.stringify(label)}`, label)
+      assert.equal((await box()).inside, true, 'the menu grew inside the window')
     }
     const press = (text) => t.evaluate(`[...document.querySelectorAll('.orca-menu button')].find((x) => x.textContent === ${JSON.stringify(text)}).click()`)
-    const open = async () => { await t.click('.orca-chat > button'); await t.until(`!document.querySelector('.orca-chats').hidden`, 'the chats') }
-    const listed = () => t.evaluate(`[...document.querySelectorAll('.orca-chats button')].map((x) => (x.getAttribute('aria-checked') === 'true' ? '* ' : '') + x.textContent)`)
-    const box = () => t.evaluate(`(() => { const m = document.querySelector('.orca-menu'), r = m.getBoundingClientRect(); return { w: m.offsetWidth, h: m.offsetHeight, inside: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, wide: m.scrollWidth > m.clientWidth } })()`)
+    const open = async () => { await t.click('.orca-chat > button'); await t.until(`document.activeElement.type === 'search'`, 'the chats, ready to search') }
+    const name = `(x) => (x.getAttribute('aria-checked') === 'true' ? '* ' : '') + x.textContent`
+    const listed = () => t.evaluate(`[...document.querySelectorAll('.orca-models button:enabled')].map(${name})`)
+    const fixed = () => t.evaluate(`[...document.querySelectorAll('.orca-menu > button')].filter((x) => x.getClientRects().length).map(${name})`)
+    const find = async (text) => { await t.evaluate(`document.querySelector('.orca-menu input').select()`); await b.send('Input.insertText', { text }) }
+    const arrow = (name) => t.key(name, name, { ArrowDown: 40, ArrowUp: 38, Enter: 13 }[name])
+    const box = () => t.evaluate(`(() => { const m = document.querySelector('.orca-menu'), r = m.getBoundingClientRect(); return { w: m.offsetWidth, h: m.offsetHeight, inside: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && r.top >= 0, wide: m.scrollWidth > m.clientWidth } })()`)
     await t.until(`document.querySelector('#orca-crew .orca-what')?.textContent === 'Nobody' && document.querySelector('#sync .label').textContent === 'Live'`, 'the header')
 
     // Nobody: no chat to choose. A bot is one click, and starts one of this board.
     await t.click('#orca-crew')
-    await t.until(`document.querySelectorAll('.orca-bots button').length === 3`, 'the bots')
+    await t.until(`document.querySelectorAll('.orca-bots button').length === 11`, 'the bots')
     assert.equal(await t.evaluate(`!!${row}`), false)
-    const before = await box()
     await press('Marta')
     await page.toast('Marta hears what you do here from now on')
     await menu('Chat: A new chat for this board')
-    assert.equal(await t.evaluate(`document.querySelector('.orca-chats').hidden`), true, 'closed until asked for')
     await open()
-    assert.deepEqual(await listed(), ['* A new chat for this board', 'Spring release', 'Home', LONG, ...chats.slice(3).map((c) => c.title)])
+    assert.deepEqual([await fixed(), await listed()], [['* A new chat for this board', 'Home'], ['Spring release', LONG, ...chats.slice(3).map((c) => c.title)]])
     assert.equal(await t.evaluate(`document.querySelector('.orca-menu').textContent.includes('words of a chat')`), false)
-    // The long list scrolls in its place, no wider than the menu was; a cut title is whole in its tooltip.
-    const now = await box()
-    assert.deepEqual([now.w, now.inside, now.wide, now.h <= 440], [before.w, true, false, true], JSON.stringify({ before, now }))
-    assert.deepEqual(await t.evaluate(`(() => { const l = document.querySelector('.orca-chats'), x = [...l.querySelectorAll('button')].find((y) => y.title.startsWith('Trail closures')), s = x.querySelector('.orca-what'); return [l.scrollHeight > l.clientHeight, s.scrollWidth > s.clientWidth, x.title] })()`), [true, true, LONG])
+
+    // One list scrolls, with its bar in sight; the rest is always there. A cut title is whole in its tooltip.
+    const seen = () => t.evaluate(`(() => {
+      const m = document.querySelector('.orca-menu'), l = m?.querySelector('.orca-models'), x = m?.querySelector('button[title^="Trail closures"]')?.querySelector('.orca-what')
+      return l && { scroll: [...m.querySelectorAll('*'), m].filter((y) => ['auto', 'scroll'].includes(getComputedStyle(y).overflowY) && y.scrollHeight > y.clientHeight).map((y) => y.className), rows: Math.floor(l.clientHeight / 29), bar: l.offsetWidth - l.clientWidth, cut: x.scrollWidth > x.clientWidth, whole: x.closest('button').title, one: x.closest('button').offsetHeight, top: l.scrollTop, end: l.scrollTop + l.clientHeight >= l.scrollHeight - 1, menu: m.scrollTop, world: document.querySelector('#world').style.transform }
+    })()`)
+    const first = await seen(), wide = await box()
+    assert.deepEqual([first.scroll, first.rows >= 9, first.bar > 10, first.cut, first.whole, first.one < 35, wide.inside, wide.wide], [['orca-models'], true, true, true, LONG, true, true, false], JSON.stringify({ first, wide }))
+    // The wheel in it, also at both ends, closes nothing and moves nothing else; nor does its bar.
+    const wheel = async (dy, n, sel = '.orca-models') => { const at = await t.center(sel); for (let i = 0; i < n; i++) { await b.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...at, deltaX: 0, deltaY: dy }); await sleep(20) } await sleep(250); return seen() }
+    const still = (x) => [x?.menu, x?.world]
+    let at = await wheel(120, 15)
+    assert.deepEqual([at?.end, ...still(at)], [true, 0, first.world])
+    at = await wheel(-120, 18)
+    assert.deepEqual([at?.top, ...still(at)], [0, 0, first.world])
+    assert.deepEqual(still(await wheel(120, 3, '.orca-menu > button')), [0, first.world], 'over what does not scroll')
+    const bar = await t.evaluate(`(() => { const r = document.querySelector('.orca-models').getBoundingClientRect(); return { x: r.right - 6, y: r.top + 28, end: r.bottom - 20 } })()`)
+    await t.drag(bar, { x: bar.x, y: bar.end }, 6)
+    at = await seen()
+    assert.deepEqual([at?.end, ...still(at)], [true, 0, first.world], 'its bar, dragged')
+
+    // The page looks again every few seconds, and draws the board and the header when something changed: the menu stays as it is.
+    await t.evaluate(`document.querySelector('.orca-menu input').focus()`)
+    await b.send('Input.insertText', { text: 'week' })
+    await t.evaluate(`document.querySelector('.orca-models').scrollTop = 200`)
+    agent(dir, (x) => { x.tasks.find((k) => k.id === 'MP-04').title += ', again' })
+    await state.worker.request('bots.set', { board: 'ws1', bot: { id: 'b-2', name: 'Otis' } }, { panel: 'boards' })
+    await t.until(`document.querySelector('#orca-crew .orca-what').textContent === 'Otis' && document.querySelector('#world').textContent.includes(', again')`, 'the board and the header drawn again')
+    await sleep(6000) // one more look
+    assert.deepEqual(await t.evaluate(`[document.querySelector('.orca-models').scrollTop, document.activeElement.value]`), [200, 'week'])
+    await state.worker.request('bots.set', { board: 'ws1', bot: { id: 'b-1', name: 'Marta' }, chat: null }, { panel: 'boards' })
+
+    // Searched by title, whatever the case and the accents. The menu keeps its size, and the two fixed ones stay.
+    const size0 = await box()
+    for (const [text, found] of [['SEÑALES y refugios', ['Señales y Refugios']], ['senales', ['Señales y Refugios']], ['week 2', chats.map((c) => c.title).filter((x) => x?.includes('week 2'))], ['lighthouse', []]]) {
+      await find(text)
+      assert.deepEqual([await listed(), (await fixed()).length, await box()], [found, 2, size0], text)
+      assert.equal(await t.evaluate(`document.querySelector('.orca-models [role=status]')?.textContent ?? ''`), found.length ? '' : 'No chats match', text)
+    }
+    await arrow('Enter')
+    assert.ok(await seen(), 'Enter with nothing found chooses nothing')
+    // Arrows go over what is found, from the box and back to it; Escape closes.
+    await find('senales')
+    const on = () => t.evaluate(`document.activeElement.title || document.activeElement.type`)
+    const went = []
+    for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp']) { await arrow(k); went.push(await on()) }
+    assert.deepEqual(went, ['Señales y Refugios', 'A new chat for this board', 'Home', 'search', 'Home'])
+    await t.key('Escape', 'Escape', 27)
+    assert.equal(await t.evaluate(`!!document.querySelector('.orca-menu')`), false)
+
+    // In a low window, and in a narrow one, all of it is inside.
+    for (const [width, height] of [[1500, 700], [1500, 430], [560, 700]]) {
+      await size(width, height)
+      await menu('Chat: A new chat for this board')
+      await open()
+      assert.deepEqual([(await box()).inside, (await seen()).scroll], [true, ['orca-models']], `${width} x ${height}`)
+      await t.shot(`chats-low-${width}-${height}`)
+    }
+    await size(1500)
+    await state.worker.request('bots.set', { board: 'ws1', bot: { id: 'b-1', name: 'Marta' }, chat: 'c-24' }, { panel: 'boards' })
     if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
       await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
       await size(width)
-      await menu('Chat: A new chat for this board')
+      await menu('Chat: Field notes, week 9')
+      await t.shot(`chats-bots-${theme}-${width}`)
       await open()
-      assert.equal((await box()).inside, true, `inside at ${width}`)
-      await t.shot(`chats-${theme}-${width}`)
+      await t.shot(`chats-open-${theme}-${width}`)
+      await find('week 1')
+      await t.shot(`chats-search-${theme}-${width}`)
+      await find('lighthouse')
+      await t.shot(`chats-none-${theme}-${width}`)
     }
-    if (shots) { await size(1500); await menu('Chat: A new chat for this board'); await open() }
+    await size(1500)
+    await menu('Chat: Field notes, week 9')
+    await open()
+    assert.equal(await t.evaluate(`(() => { const l = document.querySelector('.orca-models'), x = l.querySelector('[aria-checked=true]'), a = l.getBoundingClientRect(), r = x.getBoundingClientRect(); return x.title === 'Field notes, week 9' && r.top >= a.top - 1 && r.bottom <= a.bottom + 1 })()`), true, 'the one in use, in sight')
 
     // One of them, then Home; each message goes to the one chosen.
-    await press(LONG)
+    await find('CLOSURES after')
+    await arrow('Enter')
     await page.toast(`Marta hears what you do here from now on, in “${LONG}”`)
     await page.open('MP-02')
     await page.note('First')
@@ -1722,7 +1789,7 @@ esac
     says([{ id: 'c-new', title: LONG }, ...chats])
     await menu(`Chat: ${LONG}`)
     await open()
-    assert.equal(await t.evaluate(`document.activeElement.title`), LONG, 'opens at the one in use')
+    assert.deepEqual((await listed()).filter((x) => x.startsWith('*')), [`* ${LONG}`])
     await press('Home')
     await page.toast('Marta hears what you do here from now on, in “Home”')
     await page.open('MP-02')

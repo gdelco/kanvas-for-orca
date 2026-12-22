@@ -218,8 +218,8 @@ other, or in the panel. Nothing written in a repository, a board or a card can t
 Choose it and there is nothing else to set up: no automation, no file, no ids. The first message starts a chat of this board
 with that bot, and all the next ones go there, so the bot remembers.
 
-To have another chat of that bot hear the board, open the list in the header again: under the bot it says which one does. Click it
-and choose. The **Kanvas** panel has the same list.
+To have another chat of that bot hear the board, open the list in the header again: under the bot it says which one does. Click it,
+write part of a title to find the chat, and choose. The **Kanvas** panel has the same list, without the search.
 
 - **A new chat for this board** is what you have without choosing. Chosen again later, the next message starts another one.
 - The bot's open chats, by title, the last used first. **Home** is its Home Chat, always the one that Orca has now.
