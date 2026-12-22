@@ -735,7 +735,8 @@ test('boards and images over what Orca takes in a message: Approve, conflicts, r
       await t.until(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve')`, `Approve on ${id}`)
       await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)
     }
-    const saved = async (id) => { for (let i = 0; i < 100 && task(dir, id).state === 'proposed'; i++) await sleep(100); return task(dir, id).state }
+    // On disk, and its answer in `state.writes`, which comes a little later.
+    const saved = async (id) => { for (let i = 0; i < 100 && (task(dir, id).state === 'proposed' || !state.writes.includes(200)); i++) await sleep(100); return task(dir, id).state }
     const parts = () => state.asked.splice(0).filter((x) => x === 'upload').length
     const file = () => readFileSync(path.join(dir, 'kanvas.json'), 'utf8')
 
