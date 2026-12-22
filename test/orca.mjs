@@ -67,6 +67,8 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
       }
       if (args[0] === 'automations') return ok({ automation: { id: of('id'), ...(orca.botOfAutomation ? { bot: { botId: orca.botOfAutomation } } : {}) } })
       if (args[0] === 'bot' && args[1] === 'list') return ok({ bots: orca.bots, unreachable: [] })
+      // As the real one: the last used first, no title until it has one, and the closed ones only with --all.
+      if (args[0] === 'bot' && args[1] === 'chats') return ok({ bot: '', chats: orca.chats.filter((c) => c.bot === of('bot') && (args.includes('--all') || !c.closed)).map((c) => ({ id: c.id, title: c.title ?? null, home: !!c.home, closed: !!c.closed, lastActivityAt: c.at ?? 0, lastAsked: 'secret words', lastSaid: null, self: false })).sort((a, b) => b.lastActivityAt - a.lastActivityAt) })
       const bot = orca.bots.find((b) => b.id === of('to').slice(4))
       if (!bot) return no('bot_not_found', 'No bot')
       orca.sends++
@@ -75,7 +77,9 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
       if (orca.receipts[request]) return orca.receipts[request].said === said ? orca.receipts[request].answer : no('request_mismatch', 'Another message')
       if (bot.paused) return no('bot_paused', `${bot.name} is paused`)
       let chat = of('chat')
+      if (!chat) chat = orca.chats.find((c) => c.bot === bot.id && c.home && !c.closed)?.id ?? orca.chats[orca.chats.push({ id: `c-${++orca.n}`, bot: bot.id, home: true }) - 1].id
       if (chat === 'new') orca.chats.push({ id: chat = `c-${++orca.n}`, title: of('subject'), bot: bot.id })
+      else if (orca.chats.some((c) => c.id === chat && c.closed)) return no('session_caller_not_live', `Agent session ${chat} has ended: its chat was closed. No message was sent.`)
       else if (!orca.chats.some((c) => c.id === chat && c.bot === bot.id && !c.closed)) return no('bot_chat_not_found', `${bot.name} has no chat ${chat}`)
       orca.mail.push({ bot: bot.id, chat, type: of('type'), from: of('from'), subject: of('subject'), body: of('body'), claim: / claim (\S+) /.exec(of('body'))?.[1] })
       return (orca.receipts[request] = { said, answer: ok({ message: { id: `msg_${orca.mail.length}`, to_handle: `orca_session_id:${chat}` } }) }).answer
@@ -160,7 +164,7 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
   /** An agent, with the CLI. */
   const asks = (id) => edit((b, task) => { Object.assign(task(id), { state: 'doing' }); task(id).notes.push({ at: new Date().toISOString(), by: 'claude', text: 'Question: which one?' }) })
   /** Who hears of the board, as the Kanvas panel says it. */
-  const who = (bot) => orca.worker.request('bots.set', { board: 'folder:board', bot }, { panel: 'boards' })
+  const who = (bot, chat) => orca.worker.request('bots.set', { board: 'folder:board', bot, ...(chat === undefined ? {} : { chat }) }, { panel: 'boards' })
   const creates = () => live.flatMap((w) => w.host.callsOf('workspace.create'))
   const cleanup = async () => {
     for (const w of live) await w.deactivate()

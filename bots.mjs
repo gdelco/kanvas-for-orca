@@ -22,6 +22,14 @@ export async function listBots() {
   const { bots } = await cli(['bot', 'list'])
   return bots.filter((b) => !b.server && ID.test(b.id)).map((b) => ({ id: b.id, name: String(b.name), paused: b.paused === true }))
 }
+/** What a board keeps for the bot's Home Chat. Orca puts another in its place when the person starts afresh: no id of one is kept. */
+const HOME = 'home'
+/** The chats of a bot, the last used first: [{ id, title, closed }]. Only their titles leave here, never what is said in them. */
+async function chatsOf(bot) {
+  const { chats } = await cli(['bot', 'chats', `--bot=${bot}`, '--all'])
+  const all = chats.filter((c) => ID.test(c.id)).map((c) => (c.home && !c.closed ? { id: HOME, title: 'Home', closed: false } : { id: c.id, title: String(c.title ?? '').trim() || 'Untitled chat', closed: !!c.closed }))
+  return all.some((c) => c.id === HOME) ? all : [...all, { id: HOME, title: 'Home', closed: false }]
+}
 const isBot = (b) => typeof b?.id === 'string' && ID.test(b.id) && typeof b.name === 'string' && b.name.length > 0 && b.name.length <= 200
 
 const SAID = { approved: 'Approved', replied: 'Replied to a question on', sentBack: 'Sent back from Review', noted: 'Wrote a note on' }
@@ -48,14 +56,14 @@ const MAYBE = ['runtime_unavailable', 'remote_runtime_unavailable', 'runtime_tim
  *  the message. */
 async function send(board, m) {
   await keepReceiver(true)
-  const fields = { to: `bot:${m.bot.id}`, chat: m.chat ?? 'new', type: 'handoff', subject: `Kanvas: ${path.basename(path.dirname(board))}`, body: messageText(board, m), from: 'kanvas', 'retry-request': m.request }
+  const fields = { to: `bot:${m.bot.id}`, ...(m.chat === HOME ? {} : { chat: m.chat ?? 'new' }), type: 'handoff', subject: `Kanvas: ${path.basename(path.dirname(board))}`, body: messageText(board, m), from: 'kanvas', 'retry-request': m.request }
   try {
     const { message } = await cli(['orchestration', 'send', ...Object.entries(fields).map(([k, v]) => `--${k}=${v}`), '--full'], 60000)
     const chat = String(message?.to_handle ?? '').replace(/^orca_session_id:/, '') // Orca names a chat by its session
-    return ID.test(chat) ? chat : m.chat
+    return m.chat !== HOME && ID.test(chat) ? chat : m.chat
   } catch (e) {
     const sure = !!e.code && !MAYBE.includes(e.code), { name } = m.bot
-    if (e.code === 'bot_chat_not_found' && m.chat) throw Object.assign(new Error(`${name} closed the chat of this board`), { code: 'no_chat', sure })
+    if (['bot_chat_not_found', 'session_caller_not_live'].includes(e.code) && m.chat && m.chat !== HOME) throw Object.assign(new Error(`${name} closed the chat of this board`), { code: 'no_chat', sure })
     const why = { bot_paused: `${name} is paused in Orca`, bot_not_found: `${name} is no longer one of your bots in Orca; choose another one`, bots_disabled: 'bots are off in Orca' }[e.code]
     throw Object.assign(new Error(why ?? `Orca did not take the message for ${name}: ${e.message.replace(/\.$/, '')}`), { sure })
   }
@@ -64,7 +72,7 @@ async function send(board, m) {
 /** @param {any} orca @param {{ started: any, approved: () => any }} deps agents.mjs and approvals.mjs for this worker */
 export function bots(orca, { started, approved }) {
   const changed = () => orca.panels.post('agents', {})
-  /** `chat` null: the first message starts a chat of this board, and the next ones go there, so that the bot remembers.
+  /** `chat` null: the next message starts a chat of this board, and the ones after go there, so that the bot remembers.
    *  `chosen`: the person has said who, even if nobody. */
   const hears = async (board) => { const kept = await orca.storage.get(keyOf(board)); return { bot: kept?.bot ?? null, chat: kept?.chat ?? null, chosen: !!kept } }
   /** @type {Promise<unknown>} */
@@ -89,15 +97,27 @@ export function bots(orca, { started, approved }) {
     send: async (board, m) => inChat(board, m, await send(board, m)),
     newChat: (board, m) => inChat(board, m, null),
 
-    /** The person chooses: `bot`, { id, name }, or null for nobody. */
-    set: (board, bot) => serial(async () => {
+    /** The person chooses: `bot`, { id, name }, or null for nobody; and `chat`, one of that bot's or null for a new one of this
+     *  board. Without it, the same bot goes on where it was. */
+    set: (board, bot, chat) => serial(async () => {
       if (bot !== null && !isBot(bot)) throw Object.assign(new Error('Choose a bot'), { code: 'invalid_params' })
       const was = await hears(board), same = was.bot?.id === bot?.id
-      if (!same) await approved().drop(board, !!was.bot && !!bot)
-      await orca.storage.set(keyOf(board), { board, bot: bot && { id: bot.id, name: bot.name }, chat: same ? was.chat : null })
+      if (!bot || chat === undefined) chat = same ? was.chat : null
+      const moved = same && chat !== was.chat
+      if (chat !== null && chat !== HOME && (moved || !same) && !(await chatsOf(bot.id)).some((c) => c.id === chat && !c.closed)) throw Object.assign(new Error(`${bot.name} has no such chat open`), { code: 'invalid_params' })
+      if (!same || moved) await approved().drop(board, moved ? 'chat' : !!was.bot && !!bot)
+      await orca.storage.set(keyOf(board), { board, bot: bot && { id: bot.id, name: bot.name }, chat })
       if (bot) approved().wake(board)
       changed()
     }),
+
+    /** The chats that can hear of a board, those of its bot, and the one that does: `chat`, null for a new one with the next
+     *  message. `closed`: it had one, and it was closed. One that is in no list goes on under another id since a /clear. */
+    async chats(board) {
+      const { bot, chat } = await hears(board), all = bot ? await chatsOf(bot.id) : [], closed = all.some((c) => c.id === chat && c.closed)
+      const open = all.filter((c) => !c.closed).map(({ id, title }) => ({ id, title }))
+      return { chats: closed || !chat || open.some((c) => c.id === chat) ? open : [{ id: chat, title: 'The chat of this board' }, ...open], chat: closed ? null : chat, closed }
+    },
 
     /** The name of the bot of an automation. Asked to Orca once; meanwhile, and with none, "the automation". */
     nameOf(automation) {

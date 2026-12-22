@@ -91,7 +91,7 @@ In folders you chose for a board, in its own folder, and in the plugin storage O
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
 | The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, its model and effort, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose, and the last model and effort for each. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When you confirm **Start agent…** |
-| The plugin's storage in Orca | Per board: the bot that hears of it, and the chat they have about it | When you choose one, in the board's header or in the **Kanvas** panel |
+| The plugin's storage in Orca | Per board: the bot that hears of it, and the id of the chat where it does | When you choose one, in the board's header or in the **Kanvas** panel |
 | A temporary folder, `kanvas-models-*` | Nothing: an agent's tool runs in it while it lists its models. Those tools keep their own files as usual | While **Start agent…** asks for the models; then it is removed |
 | `~/.kanvas-for-orca/` | Per board, a registry of what you approved or wrote and what came of it (ids, times and a hash of each card's title and description), and the path of the workspace where a bot said that an agent works on a card; and your config of agent approvals | Only where a bot hears of the board, or if you turn agent approvals on |
 | `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Once your approvals config exists, or a bot is told something |
@@ -153,7 +153,9 @@ agents' own tools among them may ask their provider over the network. The `orca`
   processes can read it. Without a model, the prompt goes through the plugin API;
 - `git for-each-ref` in the project you chose and, if it has no base branch Orca would find, `orca repo show
   --repo=id:<project> --json`, when you press **Start agent**: they only read which branch the new one can start from;
-- `orca bot list --json`, when you open the list of who hears of a board or the **Kanvas** panel, to list your bots;
+- `orca bot list --json` and, for the bot chosen, `orca bot chats --json`, when you open the list of who hears of a board or the
+  **Kanvas** panel, to list your bots and
+  the titles of its chats (Orca's answer also has the last words of each, which the plugin drops);
 - `orca orchestration send --to=bot:<id> …`, only on a board where you chose a bot, to tell it what you did there: the path of
   the board and the ids of the cards, nothing written in them ([what it says](docs/agents.md#a-bot));
 - `orca worktree show --worktree=<workspace> --json`, run by the receiver when your bot says where an agent of its own works

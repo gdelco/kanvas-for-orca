@@ -216,7 +216,16 @@ other, or in the panel. Nothing written in a repository, a board or a card can t
 ### A bot
 
 Choose it and there is nothing else to set up: no automation, no file, no ids. The first message starts a chat of this board
-with that bot, and all the next ones go there, so the bot remembers. If you close that chat, the next message starts a new one.
+with that bot, and all the next ones go there, so the bot remembers.
+
+To have another chat of that bot hear the board, open the list in the header again: under the bot it says which one does. Click it
+and choose. The **Kanvas** panel has the same list.
+
+- **A new chat for this board** is what you have without choosing. Chosen again later, the next message starts another one.
+- The bot's open chats, by title, the last used first. **Home** is its Home Chat, always the one that Orca has now.
+- What is still to be sent goes to the chat you choose. What was sent stays where it is.
+- If you close the chat, the list says so and the next message starts a new one.
+- On a board with an automation it is only the chat for the rest: the automation keeps its own.
 
 - Only what you do in the editor is told: an approval (**Approve**, `A`, **Approve all**), a reply to an agent's question, a card
   sent back from Review, and any other note you write on a card. Never what the CLI, an agent, a change of the file or YOLO does.

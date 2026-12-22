@@ -289,6 +289,7 @@ export default function activate(orca) {
   let count = { ...ITEM, text: 'Kanvas' }, note = null, shown = null
   const paint = () => {
     const item = { ...count, ...(approved.item() ?? note ?? {}) }
+    item.tooltip = item.tooltip.slice(0, 256) // Orca refuses the item with a longer one
     if (JSON.stringify(item) === shown) return
     shown = JSON.stringify(item)
     call('statusBar.update', item).catch(() => { shown = null })
@@ -549,14 +550,18 @@ export default function activate(orca) {
   // Who hears of each board (bots.mjs), for the panel's section and for the header of the board itself, which changes its own
   // board only, and only when the person presses a choice there. Nothing written in a board, a card or a repository gets here.
   orca.panels.handle('bots.boards', async () => Promise.all((await boards()).map(async (b) => {
-    const { bot, automation } = await approved.now(await fs.realpath(path.join(b.path, BOARD)))
-    return { board: b.id, title: b.label, detail: b.detail, bot, automation: hearing.nameOf(automation) }
+    const file = await fs.realpath(path.join(b.path, BOARD)), [{ bot, automation }, { chat }] = await Promise.all([approved.now(file), hearing.hears(file)])
+    return { board: b.id, title: b.label, detail: b.detail, bot, chat, automation: hearing.nameOf(automation) }
   })))
   orca.panels.handle('bots.list', listBots)
-  orca.panels.handle('bots.set', async (input, { panel }) => {
+  const heardBoard = async (input, panel) => {
     const b = panel.contributionId === 'boards' ? (await boards()).find((x) => x.id === input?.board) : null
     if (!b && panel.contributionId === 'boards') throw fail('action_failed', 'That board is no longer one of the Kanvas boards in Orca')
-    await hearing.set(await fs.realpath(b ? path.join(b.path, BOARD) : await boardOf(input)), input?.bot ?? null)
+    return fs.realpath(b ? path.join(b.path, BOARD) : await boardOf(input))
+  }
+  orca.panels.handle('bots.chats', async (input, { panel }) => hearing.chats(await heardBoard(input, panel)))
+  orca.panels.handle('bots.set', async (input, { panel }) => {
+    await hearing.set(await heardBoard(input, panel), input?.bot ?? null, input?.chat)
     return null
   })
 

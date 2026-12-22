@@ -509,20 +509,32 @@
   addEventListener('resize', fitHeader)
   document.addEventListener('DOMContentLoaded', () => new MutationObserver(fitHeader).observe(/** @type {Element} */ (document.querySelector('header.top')), { childList: true, subtree: true, attributeFilter: ['hidden'] }))
 
-  // Nobody, or one of the person's bots. Only their own press on one of them changes it.
+  // Nobody, or one of the person's bots, and under the one chosen its chat. Only their own press on one of them changes it.
   async function chooseWho() {
     const { h, icon, dropdown, closeMenu, toast } = kanvas(), btn = crewButton(), { bot, automation } = agents?.hears ?? {}
     if (!btn) return
-    const pick = async (/** @type {any} */ b) => {
+    const pick = async (/** @type {any} */ b, /** @type {any} */ chat = null) => {
       closeMenu(true)
-      try { await ask('bots.set', { bot: b && { id: b.id, name: b.name } }); toast(`${b?.name ?? 'Nobody'} hears ${automation ? 'the rest' : 'what you do here'} from now on`) } catch (e) { toast(`Nothing was changed: ${e.message}`, 'error') }
+      try { await ask('bots.set', { bot: b && { id: b.id, name: b.name }, ...(chat && { chat: chat.id }) }); toast(`${b?.name ?? 'Nobody'} hears ${automation ? 'the rest' : 'what you do here'} from now on${chat ? `, in ${chat.id ? `“${chat.title}”` : 'a new chat'}` : ''}`) } catch (e) { toast(`Nothing was changed: ${e.message}`, 'error') }
       showAgents()
     }
     const box = h('div', { class: 'orca-bots', role: 'group', 'aria-label': 'Who' })
-    const draw = (/** @type {any[]} */ list, /** @type {string} */ says) => box.replaceChildren(...[null, ...list].map((b) => h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': String(b?.id === bot?.id), onclick: () => pick(b) },
-      icon('check'), h('span', { class: 'lbl' }, b?.name ?? 'Nobody', b?.paused && h('small', {}, 'paused')))), says && h('div', { class: 'ctx-head', role: 'status' }, says))
+    const choice = (/** @type {boolean} */ on, /** @type {() => void} */ onclick, /** @type {any[]} */ ...says) => h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': String(on), onclick }, icon('check'), h('span', { class: 'lbl' }, ...says))
+    const its = h('div', { class: 'orca-chat' }), which = automation ? 'Chat for the rest' : 'Chat'
+    const chats = (/** @type {any} */ { chats: open, chat, closed }) => {
+      const all = [{ id: null, title: 'A new chat for this board' }, ...open], now = all.find((c) => c.id === chat)
+      const list = h('div', { class: 'orca-chats', role: 'group', 'aria-label': which, hidden: true }, all.map((c) => { const b = choice(c === now, () => pick(bot, c), h('span', { class: 'orca-what' }, c.title)); b.title = c.title; return b }))
+      const more = h('button', { type: 'button', 'aria-expanded': 'false', title: now.title, onclick: () => {
+        list.hidden = !list.hidden
+        more.setAttribute('aria-expanded', String(!list.hidden))
+        if (!list.hidden) list.querySelector('[aria-checked=true]').focus()
+      } }, icon('chevron'), h('span', { class: 'lbl' }, h('span', { class: 'orca-what' }, `${which}: ${now.title}`)))
+      its.replaceChildren(more, ...(closed ? [h('div', { class: 'ctx-head' }, 'The chat it had was closed. The next message starts a new one.')] : []), list)
+    }
+    const draw = (/** @type {any[]} */ list, /** @type {string} */ says) => box.replaceChildren(...[null, ...list].flatMap((b) => [choice(b?.id === bot?.id, () => pick(b), b?.name ?? 'Nobody', b?.paused && h('small', {}, 'paused')), b && b.id === bot?.id && its]).filter(Boolean), says && h('div', { class: 'ctx-head', role: 'status' }, says))
     draw([], 'Asking Orca for your bots…')
     dropdown(btn, [{ head: automation ? `${automation} hears what you approve here, through an Orca automation. Who hears the rest: ${REST}?` : 'Who hears what you do here: what you approve, reply, send back and write' }, { node: box }], { cls: 'orca-menu', label: 'Who hears what you do here' })
+    if (bot) ask('bots.chats', {}).then(chats, (e) => its.replaceChildren(h('div', { class: 'ctx-head' }, `Orca did not list its chats: ${e.message}`)))
     try { const list = await ask('bots.list', {}); draw(list, list.length ? '' : 'You have no bots in Orca yet. Make one there first.') } catch (e) { draw([], `Orca did not list your bots: ${e.message}`) }
   }
 
@@ -566,7 +578,12 @@ header.top > .brand { flex-shrink: 50; min-width: 90px; }
 @media (max-width: 640px), (pointer: coarse) { #orca-crew { height: 40px; padding: 0 4px; } }
 @media (max-width: 640px) { .brand { flex-basis: auto; } #orca-crew .orca-what > * { display: block; font-size: 11px; line-height: 1.2; } #orca-crew i { display: none; } }
 .toast .msg:has(.link) { -webkit-line-clamp: 4; }
-.orca-bots { display: flex; flex-direction: column; }
+.orca-bots, .orca-chats:not([hidden]) { display: flex; flex-direction: column; }
+.orca-chat { width: 0; min-width: 100%; }
+.ctx-menu .orca-chat :is(button, .ctx-head) { padding-left: 22px; }
+.ctx-menu .orca-chat > button { color: var(--muted); }
+.orca-chats { max-height: 220px; margin-left: 14px; overflow-y: auto; border-left: 1px solid var(--border); }
+.ctx-menu .orca-chats button { padding-left: 9px; }
 .orca-done { border-color: var(--done); }
 .orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-unsent, .orca-sent { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }

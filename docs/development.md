@@ -69,7 +69,7 @@ orca plugin test .              # every test/*.test.mjs
   terminals, approvals waiting or claimed, and with `KANVAS_PY` the prompt's own commands from another project.
 - `test/bots.test.mjs`: who hears of a board, against the stand-in Orca of `test/orca.mjs` (bots, its mail, terminals and
   workspaces, all fake): a bot told by a message, claimed once; replies, cards sent back and notes; a bot paused or gone, a
-  closed chat, a restart; the agent it links to a card; a board with an automation; who may change it; and the panel.
+  closed chat, the chat that the person chooses, a restart; the agent it links to a card; a board with an automation; who may change it; and the panel.
 - `test/models.test.mjs`: the models and efforts of each agent, with stand-ins of the agents' tools (`test/tools.mjs`)
   that say what the real ones say: each list, no list, garbage, errors, a login, too much output, one that hangs and what
   it started, one question at a time, and what is kept.

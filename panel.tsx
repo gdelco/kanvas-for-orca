@@ -11,7 +11,9 @@ type Dest = { workspace: string; label: string; path: string; existing: string |
 type Approvals = { state: 'off' | 'on' | 'paused' | 'invalid'; config: string; error: string | null; boards: string[]; receiver: string }
 /** Who hears of a board (bots.mjs): one of the person's bots, or nobody; and the bot of the automation that gets its approvals. */
 type Bot = { id: string; name: string; paused?: boolean }
-type Hears = { board: string; title: string; detail: string; bot: Bot | null; automation: string | null }
+type Hears = { board: string; title: string; detail: string; bot: Bot | null; chat: string | null; automation: string | null }
+/** The chats of its bot, the one that hears (null: a new one), and of what board, bot and chat this is the answer. */
+type Chats = { chats: { id: string; title: string }[]; chat: string | null; closed: boolean; of: string }
 
 const boards = atom<Board[] | null>(null)
 const dests = atom<Dest[]>([])
@@ -24,6 +26,7 @@ const hears = atom<Hears[]>([])
 const hearsBoard = atom('')
 const bots = atom<Bot[] | null>(null)
 const botsProblem = atom<string | null>(null)
+const chats = atom<Chats | null>(null)
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -39,6 +42,7 @@ async function refresh(): Promise<void> {
     set(status, approvals)
     if (!free.some((d) => d.workspace === read(dest))) set(dest, free[0]?.workspace ?? '')
     set(problem, null)
+    set(chats, null)
     await Promise.all([heard(), askBots()])
   } catch (e) {
     set(problem, message(e))
@@ -70,6 +74,17 @@ export function setup(ctx: PanelContext): void {
 
 async function heard(): Promise<void> {
   try { set(hears, (await plugin.request('bots.boards', {})) as unknown as Hears[]) } catch (e) { set(problem, message(e)) }
+  await askChats()
+}
+
+const shown = () => read(hears).find((x) => x.board === read(hearsBoard)) ?? read(hears)[0]
+const chatsOf = (c: Hears) => `${c.board} ${c.bot?.id} ${c.chat}`
+
+/** Asked to Orca only for another board, bot or chat, or with Refresh. */
+async function askChats(): Promise<void> {
+  const c = shown()
+  if (!c?.bot || read(chats)?.of === chatsOf(c)) return
+  try { set(chats, { ...((await plugin.request('bots.chats', { board: c.board })) as unknown as Omit<Chats, 'of'>), of: chatsOf(c) }) } catch (e) { set(botsProblem, `Orca did not list the chats of ${c.bot.name}: ${message(e)}`) }
 }
 
 async function askBots(): Promise<void> {
@@ -77,27 +92,29 @@ async function askBots(): Promise<void> {
   try { set(bots, (await plugin.request('bots.list', {})) as unknown as Bot[]); set(botsProblem, null) } catch (e) { set(botsProblem, `Orca did not list your bots: ${message(e)}`) }
 }
 
-async function choose(board: string, bot: Bot | null): Promise<void> {
-  try { await plugin.request('bots.set', { board, bot: bot && { id: bot.id, name: bot.name } }); set(botsProblem, null) } catch (e) { set(botsProblem, message(e)) }
+async function choose(board: string, bot: Bot | null, chat?: string | null): Promise<void> {
+  try { await plugin.request('bots.set', { board, bot: bot && { id: bot.id, name: bot.name }, ...(chat === undefined ? {} : { chat }) }); set(botsProblem, null) } catch (e) { set(botsProblem, message(e)) }
   await heard()
 }
 
-/** The value of the option that chooses nobody: Orca takes no empty one, and no bot has this id. */
+/** The value of the option that chooses nobody, or a new chat: Orca takes no empty one, and no bot or chat has this id. */
 const NOBODY = '-'
 
 function WhoHears() {
-  const all = read(hears), c = all.find((x) => x.board === read(hearsBoard)) ?? all[0]
+  const all = read(hears), c = shown()
   if (!c) return null
-  const list = read(bots) ?? [], { bot, automation } = c, gone = bot && !list.some((b) => b.id === bot.id)
+  const list = read(bots) ?? [], { bot, automation } = c, gone = bot && !list.some((b) => b.id === bot.id), its = read(chats)?.of === chatsOf(c) ? read(chats) : null
   return (
     <Stack gap="sm">
       <Text weight="medium">Who hears what you do on a board</Text>
-      {all.length > 1 ? <Select label="Board" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => set(hearsBoard, v)} /> : null}
+      {all.length > 1 ? <Select label="Board" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => { set(hearsBoard, v); void askChats() }} /> : null}
       {automation ? <Text muted size="xs">{`${automation.replace(/^./, (x) => x.toUpperCase())} hears what you approve on this board, through an Orca automation. It does not hear the rest: your notes, your replies and the cards you send back.`}</Text> : null}
       <Select label={automation ? 'Who hears the rest' : 'Who hears it'} value={bot?.id ?? NOBODY} options={[{ value: NOBODY, label: 'Nobody' }, ...(gone ? [{ value: bot.id, label: bot.name }] : []), ...list.map((b) => ({ value: b.id, label: b.paused ? `${b.name} (paused)` : b.name }))]}
         onChange={(v) => choose(c.board, list.find((b) => b.id === v) ?? null)} />
+      {bot && its ? <Select label={automation ? 'Chat for the rest' : 'Chat'} value={its.chat ?? NOBODY} options={[{ value: NOBODY, label: 'A new chat for this board' }, ...its.chats.map((x) => ({ value: x.id, label: x.title }))]} onChange={(v) => choose(c.board, bot, v === NOBODY ? null : v)} /> : null}
+      {bot && its?.closed ? <Text muted size="xs">The chat it had was closed. The next message starts a new one.</Text> : null}
       {read(botsProblem) ? <Text tone="danger" size="xs">{read(botsProblem)}</Text> : read(bots)?.length === 0 ? <Text muted size="xs">You have no bots in Orca yet. Make one there, then press Refresh.</Text> : null}
-      <Text muted size="xs">{automation ? 'A bot gets it as messages, in one chat of this board. The automation stays as it is.' : 'A bot is told what you approve, reply, send back and write in the editor, in one chat of this board. It decides, and starts its own agents.'}</Text>
+      <Text muted size="xs">{automation ? 'A bot gets it as messages. The automation stays as it is, with its own chat.' : 'A bot is told what you approve, reply, send back and write in the editor. It decides, and starts its own agents.'}</Text>
     </Stack>
   )
 }

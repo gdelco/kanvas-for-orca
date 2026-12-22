@@ -424,7 +424,7 @@ export function approvals(orca, show, crew) {
     },
     /** Looks at the board soon: its bot changed. */
     wake: (board) => engineFor({ board }).wake(),
-    /** Its bot changed: with `keep`, what waits goes to the new one; else it ends there. */
+    /** Its bot changed: with `keep`, what waits goes to the new one; else it ends there. `keep` 'chat': only its chat did. */
     drop: (board, keep) => engineFor({ board }).drop(keep),
     retry: () => { for (const e of engines.values()) e.retry() },
     item: () => configWarning ?? [...engines.values()].map((e) => e.warning).find(Boolean) ?? null,
@@ -700,7 +700,7 @@ function engine(orca, board, changed, entryOf, botOn, crew) {
       // A message that may have arrived and is not claimed: it is no longer one, so a claim of it does nothing.
       for (const m of (reg.messages ?? []).filter((x) => isOut(x) && x.status !== 'sent')) if (!(await exists(claimOf(board, m.id)))) release(reg, m, null)
       refusedAt = 0
-      for (const a of reg.approvals.filter((x) => x.by && (open(x) || x.status === 'failed'))) {
+      for (const a of reg.approvals.filter((x) => x.by && (open(x) || (x.status === 'failed' && keep !== 'chat')))) {
         delete a.error
         if (keep && open(a)) continue
         Object.assign(a, { status: 'dropped', reason: 'the bot of the board changed' })

@@ -1643,6 +1643,120 @@ esac
   }
 })
 
+test("The bot's chat, under it in the header's list: which one hears, and another with a click", { skip, timeout: 90000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-')), oldPath = process.env.PATH, was = { ...io }
+  const sent = path.join(bin, 'sent'), config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const LONG = 'Trail closures after the storm, with the detours that the rangers agreed on and the signs that are still to be printed'
+  const chats = [{ id: 'c-1', title: 'Spring release' }, { id: 'c-home', title: null, home: true }, { id: 'c-2', title: LONG }, ...Array.from({ length: 30 }, (_, i) => ({ id: `c-${i + 3}`, title: `Field notes, week ${30 - i}` }))]
+  const says = (list) => writeFileSync(path.join(bin, 'chats'), JSON.stringify({ ok: true, result: { bot: 'Marta', chats: list.map((c) => ({ home: false, closed: false, lastAsked: 'words of a chat', ...c })) } }))
+  says(chats)
+  for (const name of ['orca', 'orca-ide']) {
+    writeFileSync(path.join(bin, name), `#!/bin/sh
+case "$1 $2" in
+  "bot list") echo '{"ok":true,"result":{"bots":[{"id":"b-1","name":"Marta"},{"id":"b-2","name":"Otis"}]}}' ;;
+  "bot chats") cat "${bin}/chats" ;;
+  "automations show") echo '{"ok":true,"result":{"automation":{"bot":{"botId":"b-2"}}}}' ;;
+  *) printf '%s ' "$@" | grep -o -- '--chat=[^ ]*' >> "${sent}" || echo none >> "${sent}"; echo '{"ok":true,"result":{"message":{"id":"msg_1","to_handle":"orca_session_id:c-new"}}}' ;;
+esac
+`)
+    chmodSync(path.join(bin, name), 0o755)
+  }
+  const b = await browser()
+  let page
+  Object.assign(io, { delayMs: 200 })
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`
+  try {
+    const size = (width) => b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+    await size(1500)
+    const t = tools(b), state = await openPlugin(b, dir)
+    page = crewTools(t, state)
+    const goes = async (n) => { for (let i = 0; i < 100 && !(existsSync(sent) && readFileSync(sent, 'utf8').trim().split('\n').length === n); i++) await sleep(50); return readFileSync(sent, 'utf8').trim().split('\n') }
+    const row = `document.querySelector('.orca-chat > button')`
+    const menu = async (label) => {
+      if (await t.evaluate(`!!document.querySelector('.orca-menu')`)) await t.key('Escape', 'Escape', 27)
+      await sleep(400) // as a person: the page ignores a press this soon after its menu closed
+      await t.click('#orca-crew')
+      await t.until(`${row}?.textContent === ${JSON.stringify(label)}`, label)
+    }
+    const press = (text) => t.evaluate(`[...document.querySelectorAll('.orca-menu button')].find((x) => x.textContent === ${JSON.stringify(text)}).click()`)
+    const open = async () => { await t.click('.orca-chat > button'); await t.until(`!document.querySelector('.orca-chats').hidden`, 'the chats') }
+    const listed = () => t.evaluate(`[...document.querySelectorAll('.orca-chats button')].map((x) => (x.getAttribute('aria-checked') === 'true' ? '* ' : '') + x.textContent)`)
+    const box = () => t.evaluate(`(() => { const m = document.querySelector('.orca-menu'), r = m.getBoundingClientRect(); return { w: m.offsetWidth, h: m.offsetHeight, inside: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, wide: m.scrollWidth > m.clientWidth } })()`)
+    await t.until(`document.querySelector('#orca-crew .orca-what')?.textContent === 'Nobody' && document.querySelector('#sync .label').textContent === 'Live'`, 'the header')
+
+    // Nobody: no chat to choose. A bot is one click, and starts one of this board.
+    await t.click('#orca-crew')
+    await t.until(`document.querySelectorAll('.orca-bots button').length === 3`, 'the bots')
+    assert.equal(await t.evaluate(`!!${row}`), false)
+    const before = await box()
+    await press('Marta')
+    await page.toast('Marta hears what you do here from now on')
+    await menu('Chat: A new chat for this board')
+    assert.equal(await t.evaluate(`document.querySelector('.orca-chats').hidden`), true, 'closed until asked for')
+    await open()
+    assert.deepEqual(await listed(), ['* A new chat for this board', 'Spring release', 'Home', LONG, ...chats.slice(3).map((c) => c.title)])
+    assert.equal(await t.evaluate(`document.querySelector('.orca-menu').textContent.includes('words of a chat')`), false)
+    // The long list scrolls in its place, no wider than the menu was; a cut title is whole in its tooltip.
+    const now = await box()
+    assert.deepEqual([now.w, now.inside, now.wide, now.h <= 440], [before.w, true, false, true], JSON.stringify({ before, now }))
+    assert.deepEqual(await t.evaluate(`(() => { const l = document.querySelector('.orca-chats'), x = [...l.querySelectorAll('button')].find((y) => y.title.startsWith('Trail closures')), s = x.querySelector('.orca-what'); return [l.scrollHeight > l.clientHeight, s.scrollWidth > s.clientWidth, x.title] })()`), [true, true, LONG])
+    if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
+      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+      await size(width)
+      await menu('Chat: A new chat for this board')
+      await open()
+      assert.equal((await box()).inside, true, `inside at ${width}`)
+      await t.shot(`chats-${theme}-${width}`)
+    }
+    if (shots) { await size(1500); await menu('Chat: A new chat for this board'); await open() }
+
+    // One of them, then Home; each message goes to the one chosen.
+    await press(LONG)
+    await page.toast(`Marta hears what you do here from now on, in “${LONG}”`)
+    await page.open('MP-02')
+    await page.note('First')
+    assert.deepEqual(await goes(1), ['--chat=c-2'])
+    await menu(`Chat: The chat of this board`) // Orca said it goes on under another id
+    says([{ id: 'c-new', title: LONG }, ...chats])
+    await menu(`Chat: ${LONG}`)
+    await open()
+    assert.equal(await t.evaluate(`document.activeElement.title`), LONG, 'opens at the one in use')
+    await press('Home')
+    await page.toast('Marta hears what you do here from now on, in “Home”')
+    await page.open('MP-02')
+    await page.note('Second')
+    assert.deepEqual(await goes(2), ['--chat=c-2', 'none'], 'with no --chat, where Orca has the Home Chat now')
+
+    // One that was closed: the list says it.
+    await menu('Chat: Home')
+    await open()
+    await press('Spring release')
+    await page.toast('in “Spring release”')
+    says(chats.map((c) => (c.id === 'c-1' ? { ...c, closed: true } : c)))
+    await menu('Chat: A new chat for this board')
+    assert.match(await t.evaluate(`document.querySelector('.orca-chat').innerText`), /The chat it had was closed\. The next message starts a new one\./)
+    if (shots) await t.shot('chats-closed')
+
+    // With an automation it is only the chat for the rest.
+    writeFileSync(config, JSON.stringify({ version: 1, boards: [{ board: path.join(dir, 'kanvas.json'), automation: '11111111-2222-4333-8444-555555555555' }] }))
+    await t.until(`document.querySelector('#orca-crew .orca-what').textContent === 'Otis + Marta'`, 'the automation')
+    await t.evaluate(`document.querySelector('.p-back')?.click()`)
+    await menu('Chat for the rest: A new chat for this board')
+    if (shots) await t.shot('chats-automation')
+    assert.deepEqual([state.problems, state.refused], [[], []])
+    await state.worker.deactivate()
+  } finally {
+    page?.stop()
+    Object.assign(io, was)
+    process.env.PATH = oldPath
+    rmSync(config, { force: true })
+    await b.close()
+    for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
 test('The header never cuts the name of who hears: the counters give up their labels first, then the search box closes', { skip, timeout: 90000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))

@@ -187,6 +187,96 @@ on('the chat was closed: a new one of this board, at once', async (t) => {
   assert.ok(a !== b && b === c, 'the next ones go to the new one')
 }, { cards: 3 })
 
+/** Two bots with chats, Marta's last used first: c-now, her Home Chat, c-long; c-shut is closed. */
+const withChats = (t) => { t.orca.chats = [{ id: 'c-long', bot: 'b-1', title: 'A long one', at: 1 }, { id: 'c-home', bot: 'b-1', home: true, at: 5 }, { id: 'c-now', bot: 'b-1', title: 'Releases', at: 9 }, { id: 'c-shut', bot: 'b-1', title: 'Old', closed: true, at: 7 }, { id: 'c-otis', bot: 'b-2', title: 'Hers no', at: 8 }] }
+/** Approves, and waits until the worker has Orca's answer. */
+const told = async (t, ...ids) => { const n = mails(t).length; await t.approve(...ids); await until(() => mails(t).length > n && registry(t).messages.at(-1).status === 'sent'); return mails(t).at(-1).chat }
+
+on('the person chooses the chat: its open ones by title, the last used first; what is said there never leaves Orca', async (t) => {
+  withChats(t)
+  assert.deepEqual(await t.ask('bots.chats'), { chats: [], chat: null, closed: false }, 'nobody hears')
+  await t.who(BOT)
+  assert.deepEqual(await t.ask('bots.chats'), { chats: [{ id: 'c-now', title: 'Releases' }, { id: 'home', title: 'Home' }, { id: 'c-long', title: 'A long one' }], chat: null, closed: false })
+  await t.ask('bots.set', { bot: BOT, chat: 'c-long' })
+  assert.deepEqual([await told(t, 'MP-11'), (await t.ask('bots.chats')).chat], ['c-long', 'c-long'])
+  await t.who(BOT) // chosen again without one: it goes on there
+  assert.equal(await told(t, 'MP-12'), 'c-long')
+  // A new one, with the next message; from then on it is the one in use, by its title.
+  await t.ask('bots.set', { bot: BOT, chat: null })
+  const made = await told(t, 'MP-13'), now = await t.ask('bots.chats')
+  assert.deepEqual([['c-long', 'c-now', 'c-home'].includes(made), now.chat, now.chats.find((c) => c.id === made).title], [false, made, `Kanvas: ${path.basename(t.dir)}`])
+  assert.equal(await told(t, 'MP-14'), made)
+  // Only one of that bot's, and open; and an editor, only for its own board.
+  for (const chat of ['c-shut', 'c-otis', 'c-none', '--x', '$(x)', 7, {}]) await assert.rejects(t.ask('bots.set', { bot: BOT, chat }), /Marta has no such chat open/, String(chat))
+  await assert.rejects(t.ask('bots.set', { bot: OTIS, chat: 'c-long' }), /Otis has no such chat open/)
+  assert.deepEqual([(await t.ask('agent.state')).hears.bot, (await t.ask('bots.chats')).chat], [BOT, made])
+  await assert.rejects(t.ask('bots.chats', { workspace: 'folder:other' }), /no longer open/)
+  // Another bot starts in a chat of its own.
+  await t.who(OTIS)
+  assert.deepEqual(await t.ask('bots.chats'), { chats: [{ id: 'c-otis', title: 'Hers no' }, { id: 'home', title: 'Home' }], chat: null, closed: false })
+}, { cards: 4 })
+
+on("the bot's Home Chat: also after Orca puts another in its place", async (t) => {
+  withChats(t)
+  await t.who(BOT, 'home')
+  assert.equal(await told(t, 'MP-11'), 'c-home')
+  assert.equal((await t.ask('bots.chats')).chat, 'home')
+  t.orca.chats.find((c) => c.id === 'c-home').closed = true
+  t.orca.chats.push({ id: 'c-home-2', bot: 'b-1', home: true, at: 20 })
+  assert.deepEqual(await t.ask('bots.chats'), { chats: [{ id: 'home', title: 'Home' }, { id: 'c-now', title: 'Releases' }, { id: 'c-long', title: 'A long one' }], chat: 'home', closed: false })
+  assert.equal(await told(t, 'MP-12'), 'c-home-2')
+}, { cards: 2 })
+
+on('another chat: what waits to be sent goes there, and nothing that was sent', async (t) => {
+  withChats(t)
+  await t.who(BOT, 'c-now')
+  await told(t, 'MP-11')
+  t.orca.bots[0].paused = true
+  await t.approve('MP-12')
+  await shows(t, 'MP-12', 'unsent')
+  // One that may have arrived, too: its answer was lost.
+  await t.who(BOT, 'c-long')
+  t.orca.bots[0].paused = false
+  await t.who(BOT, 'home')
+  await until(() => mails(t).length === 2)
+  await sleep(400)
+  assert.deepEqual(mails(t).map((m) => [m.chat, /Approved: (.*)/.exec(m.body)[1]]), [['c-now', 'MP-11'], ['c-home', 'MP-12']])
+  assert.deepEqual((await claim(t, mails(t)[0].claim)).ready, ['MP-11'], 'what was sent stays as it was')
+  // Lost on the way to one chat, sent to another: only the second message counts.
+  t.orca.lose = 1
+  await t.approve('MP-13')
+  await until(() => mails(t).length === 3)
+  await sleep(300)
+  await t.who(BOT, 'c-long')
+  await until(() => mails(t).length === 4)
+  assert.deepEqual([mails(t)[3].chat, (await claim(t, mails(t)[2].claim)).code, (await claim(t, mails(t)[3].claim)).ready], ['c-long', 2, ['MP-13']])
+  // A card edited after its approval still says so.
+  t.orca.bots[0].paused = true
+  await t.approve('MP-14')
+  await shows(t, 'MP-14', 'unsent')
+  t.edit((b, task) => { task('MP-14').title = 'Another thing' })
+  t.orca.bots[0].paused = false
+  await t.who(BOT, 'c-now')
+  await until(() => registry(t).approvals.find((a) => a.task === 'MP-14').status === 'failed')
+  await t.who(BOT, 'c-long')
+  assert.match((await see(t, 'MP-14')).join(), /unsent,was not told: .*approve it again/)
+}, { cards: 4 })
+
+on('the chosen chat was closed: the list says so, and the next message starts one of this board', async (t) => {
+  withChats(t)
+  await t.who(BOT, 'c-now')
+  t.orca.chats.find((c) => c.id === 'c-now').closed = true
+  const { chats, ...now } = await t.ask('bots.chats')
+  assert.deepEqual([now, chats.map((c) => c.id)], [{ chat: null, closed: true }, ['home', 'c-long']])
+  const made = await told(t, 'MP-11')
+  assert.equal(['c-now', 'c-home', 'c-long'].includes(made), false)
+  assert.deepEqual([(await t.ask('bots.chats')).chat, (await t.ask('bots.chats')).closed], [made, false])
+  // After a /clear Orca lists it under another id: it is not closed.
+  t.orca.chats.find((c) => c.id === made).id = 'c-cleared'
+  const after = await t.ask('bots.chats')
+  assert.deepEqual([after.chat, after.closed, after.chats[0]], [made, false, { id: made, title: 'The chat of this board' }])
+}, { cards: 1 })
+
 on('changing who hears of the board with things waiting: nothing is done twice', async (t) => {
   await t.who(BOT)
   await t.approve('MP-11')
@@ -360,7 +450,8 @@ on('a board that gets an automation later keeps its automation, and a prompt fro
 }, { cards: 2 })
 
 on('the Kanvas panel: who hears of a board, from a list; what an automation hears; a bot that is gone', async (t) => {
-  const names = ['boards.list', 'board.destinations', 'approvals.status', 'bots.boards', 'bots.list', 'bots.set']
+  const names = ['boards.list', 'board.destinations', 'approvals.status', 'bots.boards', 'bots.list', 'bots.chats', 'bots.set']
+  withChats(t)
   const p = await mount(panel, { host: mockHost({ requests: Object.fromEntries(names.map((n) => [n, (input) => t.orca.worker.request(n, input, { panel: 'boards' })])) }) })
   const text = () => JSON.stringify(p.tree()), see = async (what) => { for (let i = 0; i < 300 && !what(); i++) { await sleep(10); await p.settled() } assert.ok(what(), text()) }
   const list = (label) => p.find({ type: 'Select', label }), options = (label) => list(label)?.props.options.map((o) => o.label), hears = async () => (await t.ask('agent.state')).hears.bot
@@ -371,11 +462,21 @@ on('the Kanvas panel: who hears of a board, from a list; what an automation hear
   await p.select({ type: 'Select', label: 'Who hears it' }, 'b-1')
   await see(() => list('Who hears it').props.value === 'b-1')
   assert.deepEqual(await hears(), BOT)
+  // Its chat, only where there is a bot.
+  await see(() => options('Chat'))
+  assert.deepEqual([options('Chat'), list('Chat').props.value], [['A new chat for this board', 'Releases', 'Home', 'A long one'], '-'])
+  await p.select({ type: 'Select', label: 'Chat' }, 'home')
+  await see(() => list('Chat')?.props.value === 'home')
+  await p.select({ type: 'Select', label: 'Chat' }, 'c-now')
+  await see(() => list('Chat')?.props.value === 'c-now')
+  t.orca.chats.find((c) => c.id === 'c-now').closed = true
+  await p.press({ label: 'Refresh' })
+  await see(() => text().includes('The chat it had was closed. The next message starts a new one.') && list('Chat').props.value === '-')
   t.orca.bots.shift()
   await p.press({ label: 'Refresh' })
   await see(() => options('Who hears it').join() === 'Nobody,Marta,Otis (paused)')
   await p.select({ type: 'Select', label: 'Who hears it' }, '-')
-  assert.equal(await hears(), null)
+  assert.deepEqual([await hears(), !!list('Chat')], [null, false])
   t.orca.botOfAutomation = 'b-2'
   writeFileSync(path.join(t.home, 'approvals.json'), JSON.stringify({ version: 1, boards: [{ board: t.file, automation: AUTOMATION }] }))
   await p.press({ label: 'Refresh' })
@@ -386,5 +487,7 @@ on('the Kanvas panel: who hears of a board, from a list; what an automation hear
   await see(() => text().includes('Otis hears what you approve on this board, through an Orca automation') && options('Who hears the rest'))
   await p.select({ type: 'Select', label: 'Who hears the rest' }, 'b-2')
   assert.deepEqual(await hears(), OTIS)
+  await see(() => options('Chat for the rest')?.length === 3)
+  assert.ok(text().includes('The automation stays as it is, with its own chat.'))
   assert.deepEqual([p.errors, p.warnings, p.refusals], [[], [], []])
 })
