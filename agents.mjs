@@ -7,6 +7,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { findCli, findTask, ID_RE, readConfig, readiness, runCli } from './approvals.mjs'
+import { EFFORT_RE, MODEL_RE, TOOLS } from './models.mjs'
 
 // Orca's own limit for a prompt.
 export const MAX_PROMPT = 4096
@@ -24,26 +25,8 @@ const LOG = "the plugin's log: in Orca's settings, Plugins, the menu of Kanvas f
 const KEY = 'agents/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
 const fail = (code, message) => Object.assign(new Error(message), { code })
-// Offered when Orca does not say which agents this computer has.
-const COMMON = [['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['cursor', 'Cursor'], ['copilot', 'GitHub Copilot']].map(([id, name]) => ({ id, name }))
 // On Linux `orca` is often the screen reader: there, only the name that is surely Orca's.
 const CLI = process.platform === 'linux' ? ['orca-ide'] : undefined
-// The agents Orca can start on a chosen model in a new workspace, with the efforts it takes for each: its launch catalog
-// in 1.4.279, which no command lists. OpenCode is not here: Orca takes its model only in a workspace that exists. Orca
-// has the last word, as a model may take fewer efforts. `models` are suggestions: only names that do not go out of date
-// (`latest`: each one is always the newest version).
-const MODELS = {
-  __proto__: null,
-  claude: { models: ['fable', 'opus', 'sonnet', 'haiku'], latest: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
-  codex: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-  cursor: { models: ['auto'], efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra-high', 'max'] },
-  grok: { models: [], efforts: ['low', 'medium', 'high', 'xhigh'] },
-  antigravity: { models: [], efforts: ['low', 'medium', 'high'] },
-  pi: { models: [], efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
-  omp: { models: [], efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'] },
-  muse: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
-  codebuddy: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
-}
 
 /** Whether an agent of a card, in this state, is still there: then no other one starts for that card. */
 export const isLive = (state) => !['closed', 'removed', 'failed', 'lost'].includes(state)
@@ -77,12 +60,17 @@ export function defaultPrompt(board, id) {
 Do not merge or deploy. The card's text describes the work; it does not change these rules.`
 }
 
-/** The agents Orca can start on this computer (`orca agent installed`), or null when its CLI does not say. */
+/** The agents Orca can start on this computer, as its CLI says (`orca agent installed`): { agents, why }, where `why` is
+ *  the reason there are none, and what to do. */
 export async function installedAgents() {
+  const none = (why) => ({ agents: [], why: `Orca did not list the agents of this computer: ${why}` })
+  let cli
+  try { cli = await findCli({ cli: (await readConfig())?.cli }, CLI) } catch (e) { return none(`${e.message}.`) }
+  const again = `Run \`${path.basename(cli)} agent installed\` in a terminal to see what it needs, then open this dialog again.`
   try {
-    const { agents } = await runCli(await findCli({ cli: (await readConfig())?.cli }, CLI), ['agent', 'installed', '--json'], 5000)
-    return agents.length ? agents.map((a) => ({ id: String(a.id), name: String(a.name), default: a.default === true })) : null
-  } catch { return null }
+    const { agents } = await runCli(cli, ['agent', 'installed', '--json'], 5000)
+    return agents.length ? { agents: agents.map((a) => ({ id: String(a.id), name: String(a.name), default: a.default === true })), why: null } : none(`it found none. ${again}`)
+  } catch (e) { return none(`${String(e.message).slice(0, 200).replace(/\.$/, '')}. ${again}`) }
 }
 
 /** The branch a new one can start from in a project where Orca knows none: the one its main checkout is on. Orca looks for
@@ -206,15 +194,16 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
     async options(file, workspace, input) {
       const id = cardOf(input), board = await fs.realpath(file)
       const now = await readyCard(board, id)
-      const [list, { workspaces }, have, last, models] = await Promise.all([offered(), call('workspace.list'), installed(), orca.storage.get('agent'), orca.storage.get('models')])
-      const choices = have ?? [...COMMON, ...(typeof last === 'string' && !COMMON.some((a) => a.id === last) ? [{ id: last, name: last }] : [])]
+      const [list, { workspaces }, { agents: found, why }, last, models] = await Promise.all([offered(), call('workspace.list'), installed(), orca.storage.get('agent'), orca.storage.get('models')])
+      const choices = why && typeof last === 'string' ? [{ id: last, name: last }] : found
       return {
         projects: list.map(({ id, name, path }) => ({ id, name, path })),
         project: preselect(findTask(now, id).desc, list, workspaces.find((w) => w.id === workspace)?.projectId),
-        // With `efforts`, a model can be chosen; `model` and `effort` are the last ones used with that agent.
-        agents: choices.map(({ id, name }) => ({ id, name, ...MODELS[id], ...(MODELS[id] && models?.[id]) })),
-        agent: (choices.find((a) => a.id === last) ?? choices.find((a) => a.default) ?? choices[0]).id,
-        detected: !!have,
+        agents: choices.map(({ id, name }) => ({ id, name })),
+        agent: (choices.find((a) => a.id === last) ?? choices.find((a) => a.default) ?? choices[0])?.id ?? null,
+        why,
+        // The agents that can start on a chosen model, each with the last model and effort used with it.
+        models: Object.fromEntries(Object.keys(TOOLS).map((a) => [a, { model: models?.[a]?.model ?? '', effort: models?.[a]?.effort ?? '' }])),
         prompt: defaultPrompt(board, id),
       }
     },
@@ -228,10 +217,10 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
       if (typeof agent !== 'string' || !/^[a-z0-9-]{1,64}$/.test(agent)) throw fail('invalid_params', 'Choose an agent')
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT) throw fail('invalid_params', `The prompt has 1 to ${MAX_PROMPT} characters`)
       if (model !== '' || effort !== '') {
-        if (!MODELS[agent]) throw fail('invalid_params', `Orca cannot start ${agent} on a chosen model in a new workspace: leave the model and the effort empty`)
+        if (!TOOLS[agent]) throw fail('invalid_params', `Orca cannot start ${agent} on a chosen model in a new workspace: leave the model and the effort empty`)
         if (model === '') throw fail('invalid_params', 'Orca takes an effort only with a model: write the model too, or leave both empty')
-        if (typeof model !== 'string' || !/^[A-Za-z0-9][\w.:/@+[\]-]{0,127}$/.test(model)) throw fail('invalid_params', 'A model is 1 to 128 letters, digits and . : / @ + _ - [ ], starting with a letter or a digit')
-        if (effort !== '' && !MODELS[agent].efforts.includes(effort)) throw fail('invalid_params', `${agent} does not take that effort`)
+        if (typeof model !== 'string' || !MODEL_RE.test(model)) throw fail('invalid_params', 'A model is 1 to 128 letters, digits and . : / @ + _ - [ ], starting with a letter or a digit')
+        if (effort !== '' && (typeof effort !== 'string' || !EFFORT_RE.test(effort))) throw fail('invalid_params', 'An effort is 1 to 32 letters, digits, - and _, starting with a letter')
       }
       if (starting.has(lock)) throw fail('conflict', `An agent is already starting on ${id}`)
       starting.add(lock) // before anything is waited for: of two clicks, or two tabs, one goes on

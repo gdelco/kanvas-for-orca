@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "kanvas",
   "name": "Kanvas for Orca",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "The Kanvas task board by XMihura, with its Graph and Board views, as an Orca editor for your project's kanvas.json, kept in sync with the Kanvas CLI and your agents. An independent community integration.",
   "author": { "name": "gdelco", "url": "https://github.com/gdelco" },
   "repository": "https://github.com/gdelco/kanvas-for-orca",

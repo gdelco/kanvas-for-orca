@@ -286,10 +286,13 @@
       dropdown(btn, items().map((x) => (x?.checked == null ? x : { ...x, icon: 'check' })), { cls: 'orca-menu', label: name })
       const menu = /** @type {HTMLElement} */ (document.querySelector('.orca-menu')), at = btn.getBoundingClientRect()
       if (!menu) return // this press closed it
+      // What comes late into this one, or changes with what is chosen in it, moves nothing.
+      if (menu.querySelector('.orca-models')) Object.assign(menu.style, { width: `${menu.offsetWidth}px`, height: `${menu.offsetHeight}px` })
       if (at.bottom + 6 + menu.offsetHeight > innerHeight - 4) menu.style.top = `${Math.max(4, at.top - 6 - menu.offsetHeight)}px`
-      const first = menu.querySelector('input') ?? menu.querySelector('[aria-checked=true]')
+      const chosen = /** @type {HTMLElement | null} */ (menu.querySelector('[aria-checked=true]'))
+      const first = menu.querySelector('input') ?? chosen
       first?.focus({ preventScroll: true })
-      first?.scrollIntoView({ block: 'nearest' })
+      chosen?.scrollIntoView({ block: 'nearest' })
     } })
     btn.says = (what, more, mark) => {
       btn.setAttribute('aria-label', `${name}: ${[what, more].filter(Boolean).join(' ')}`)
@@ -297,16 +300,15 @@
     }
     return btn
   }
-  // A long list has a box to search it: what does not match is hidden, and disabled so the arrows pass over it.
-  function choices(what, items, note) {
+  // The box that searches a list: what does not match is hidden, and disabled so the arrows pass over it.
+  function search(what, list = '.orca-menu') {
     const { h } = kanvas()
-    if (note) items = [...items, 'sep', { head: note }]
-    if (items.length < 9) return items
-    const buttons = (e) => [...e.target.closest('.orca-menu').querySelectorAll('button')]
-    return [{ node: h('input', { type: 'search', placeholder: `Search ${what}`, 'aria-label': `Search ${what}`, spellcheck: 'false',
-      oninput: (e) => { for (const x of buttons(e)) x.hidden = x.disabled = !x.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()) },
-      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); buttons(e).find((x) => !x.disabled)?.click() } } }) }, ...items]
+    const buttons = (e) => [...e.target.closest('.orca-menu').querySelectorAll(`${list} button`)]
+    return h('input', { type: 'search', placeholder: `Search ${what}`, 'aria-label': `Search ${what}`, spellcheck: 'false',
+      oninput: (e) => { for (const x of buttons(e)) x.hidden = x.disabled = !(x.dataset.find ?? x.textContent).toLowerCase().includes(e.target.value.trim().toLowerCase()) },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); buttons(e).find((x) => (e.target.value.trim() ? !x.disabled : x.getAttribute('aria-checked') === 'true'))?.click() } } })
   }
+  const choices = (what, items) => (items.length < 9 ? items : [{ node: search(what) }, ...items])
 
   // What the person chose for a card whose agent did not start, for the next try.
   const kept = new Map()
@@ -317,63 +319,118 @@
     if (document.querySelector('dialog[open]')) return // a second click on "Start agent…"
     if (!o.projects.length) return modal(`Start an agent on ${id}`, h('p', {}, 'Orca has no Git project on this computer to work in. Add one to Orca, then come back here.'), { ok: 'Close', cancel: null })
     const was = kept.get(id) ?? o
-    const now = { project: o.projects.find((p) => p.id === was.project), agent: o.agents.find((a) => a.id === was.agent) ?? o.agents[0] }
-    // Each agent has its own model and effort, so what is written for one never goes to another. `other`: written by hand.
-    const picks = new Map(o.agents.map((a) => {
-      const { model = '', effort = '' } = kept.has(id) && a.id === was.agent ? was : a
-      return [a.id, { model, effort, other: !!model && !a.models?.includes(model) }]
+    // Without Orca's list, an agent can be written: `byHand`.
+    const now = { project: o.projects.find((p) => p.id === was.project), agent: was.agent ?? '', byHand: !!o.why && !o.agents.some((a) => a.id === was.agent) }
+    if (!now.byHand && !o.agents.some((a) => a.id === now.agent)) now.agent = o.agent
+    // Each agent has its own model and effort, so what is chosen for one never goes to another. `other`: written by hand;
+    // `had`: what it started with, which stays among the choices.
+    const picks = new Map(Object.entries(o.models).map(([a, last]) => {
+      const { model, effort } = kept.has(id) && a === was.agent ? was : last
+      return [a, { model, effort, other: false, had: { model, effort } }]
     }))
-    const pick = () => picks.get(now.agent.id)
+    const pick = () => picks.get(now.agent)
+    // What each agent's own tool says: null while it is asked, { models, default }, or { error }. It may come late, so it
+    // only adds: what the person chose, and where things are in an open menu, stay.
+    const answers = new Map()
+    let redraw = (/** @type {string} */ _) => {}
+    const load = async (a) => {
+      answers.set(a, null)
+      answers.set(a, await ask('agent.models', { agent: a }, undefined, 30000).catch((e) => ({ error: e.message })))
+      show()
+      redraw(a)
+    }
+    const listed = (model, a = now.agent) => answers.get(a)?.models?.find((x) => x.id === model)
+    const levels = (model, p = pick()) => [...new Set([...(listed(model)?.efforts ?? []), ...(model === p.had.model && p.had.effort ? [p.had.effort] : [])])]
     const project = pill('Project', () => choices('projects', o.projects.map((p) => ({ label: [p.name, h('small', {}, p.path)], checked: p === now.project, run: () => { now.project = p; show() } }))))
-    const agent = pill('Agent', () => choices('agents', o.agents.map((a) => ({ label: a.name, checked: a === now.agent, run: () => { now.agent = a; show() } })),
-      o.detected ? null : 'Orca did not say which agents are installed here; these are common ones.'))
+    const agent = pill('Agent', () => choices('agents', [...o.agents.map((a) => ({ label: a.name, checked: !now.byHand && a.id === now.agent, run: () => { Object.assign(now, { agent: a.id, byHand: false }); show() } })),
+      o.why && { label: 'Other…', checked: now.byHand, run: () => { if (!now.byHand) Object.assign(now, { agent: '', byHand: true }); show(); agentId.focus(); agentId.select() } }].filter(Boolean)))
     const model = pill('Model and effort', () => {
+      const a = now.agent, p = pick(), known = answers.get(a), { had } = p
+      const options = h('div', { class: 'orca-models', role: 'group', 'aria-label': 'Model' }), efforts = h('div', { class: 'orca-efforts', role: 'group', 'aria-label': 'Effort' })
+      const item = (label, on, run) => {
+        const btn = h('button', { type: 'button', role: 'menuitemradio', onclick: () => { run(); show(); mark() } }, icon('check'), h('span', { class: 'lbl' }, label))
+        btn.on = on
+        return btn
+      }
       // A model leaves the menu open, as it is, to choose the effort in it; the effort closes it.
-      const head = h('div', { class: 'ctx-head' }), all = []
-      const item = (label, on, run, closes) => {
-        const btn = h('button', { type: 'button', role: 'menuitemradio', onclick: () => { if (closes) closeMenu(true); run(); show(); mark() } }, icon('check'), h('span', { class: 'lbl' }, label))
-        all.push([btn, on])
-        return { node: btn }
+      const choice = (x, note) => {
+        const btn = item([x.name, note && h('small', {}, note)], () => !p.other && p.model === x.id, () => {
+          Object.assign(p, { model: x.id, other: false })
+          if (x.id && !levels(x.id).includes(p.effort)) p.effort = ''
+        })
+        btn.dataset.find = `${x.name} ${x.id}` // not the note
+        return btn
       }
-      const { models, efforts, latest } = now.agent, set = (x) => () => Object.assign(pick(), x)
-      const list = [{ head: 'Model' }, item('Default', (p) => !p.model && !p.other, set({ model: '', other: false })),
-        ...models.map((x) => item([readable(x), latest && h('small', {}, 'latest version')], (p) => p.model === x && !p.other, set({ model: x, other: false }))),
-        item('Other…', (p) => p.other, () => { if (!pick().other) set({ model: '', other: true })(); show(); written.focus(); written.select() }, true),
-        'sep', { node: head }, ...['', ...efforts].map((x) => item(x ? readable(x) : 'Default effort', (p) => (p.model ? p.effort : '') === x, set({ effort: x }), true))]
+      // The one it started with goes before a list that did not come yet, so that it stays where it is when the list comes.
+      const first = had.model && !listed(had.model)
+      const draw = () => {
+        const said = answers.get(a), focus = [...options.children].indexOf(document.activeElement), top = options.scrollTop
+        options.replaceChildren(...[h('div', { class: 'ctx-head' }, 'Model'), choice({ id: '', name: 'Default' }, said?.default),
+          first && choice(listed(had.model) ?? { id: had.model, name: had.model }, said?.models?.length && !listed(had.model) && 'not in the list'),
+          ...(said?.models ?? []).filter((x) => !first || x.id !== had.model).map((x) => choice(x)),
+          !said && h('div', { class: 'ctx-head orca-wait', role: 'status' }, `Asking ${nameOf(a)} for its models…`),
+          said?.error && h('div', { class: 'ctx-head', role: 'status' }, `${nameOf(a)} gave no list of models: ${said.error}`),
+          said?.error && h('button', { type: 'button', role: 'menuitem', onclick: () => { load(a); draw(); (options.querySelector('[aria-checked=true]') ?? options.querySelector('button')).focus() } }, drawn('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5"/>'), h('span', { class: 'lbl' }, 'Try again'))].filter(Boolean))
+        mark()
+        if (options.isConnected) box?.dispatchEvent(new Event('input'))
+        if (focus > 0) /** @type {HTMLElement | undefined} */ (options.children[focus])?.focus({ preventScroll: true })
+        options.scrollTop = top
+      }
+      const box = known === null || known?.models?.length > 7 ? search('models', '.orca-models') : null
+      const other = item('Other…', () => p.other, () => { closeMenu(true); p.other = true; show(); written.focus(); written.select() })
+      let last = null
       const mark = () => {
-        const p = pick()
-        head.textContent = p.model ? 'Effort' : 'Effort: choose a model first'
-        all.forEach(([btn, on], i) => { btn.setAttribute('aria-checked', String(on(p))); btn.disabled = i > models.length + 1 && !p.model })
+        let has = p.model && !p.other ? levels(p.model) : []
+        if (first && p.model === had.model) has = [...new Set([had.effort, ...has].filter(Boolean))] // it stays in its place too
+        const head = has.length ? 'Effort' : p.other ? 'Effort: write it next to the model' : !p.model ? 'Effort: choose a model first' : listed(p.model) ? `${listed(p.model).name} has no effort levels` : 'Effort: its levels are not known'
+        if (last !== `${head} ${has}`) {
+          last = `${head} ${has}`
+          const focus = [...efforts.children].indexOf(document.activeElement)
+          efforts.replaceChildren(h('div', { class: 'ctx-head' }, head), ...(has.length ? ['', ...has] : []).map((x) => item(x ? readable(x) : 'Default effort', () => p.effort === x, () => { closeMenu(true); p.effort = x })))
+          if (focus > 0) /** @type {HTMLElement | undefined} */ (efforts.children[focus])?.focus({ preventScroll: true })
+        }
+        for (const btn of [...options.children, other, ...efforts.children]) if (btn.on) btn.setAttribute('aria-checked', String(btn.on()))
       }
-      mark()
-      return list
+      redraw = (late) => { if (late === a && options.isConnected) draw() }
+      draw()
+      return [box && { node: box }, { node: options }, { node: other }, ...(!known?.models || had.effort || known.models.some((x) => x.efforts.length) ? ['sep', { node: efforts }] : [])]
     })
-    const written = h('input', { class: 'orca-other', 'aria-label': 'Model name', placeholder: 'Model name', maxlength: 128, pattern: '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', title: 'Letters, digits and . : / @ + _ - [ ]', autocomplete: 'off', spellcheck: 'false', oninput: () => { pick().model = written.value; show() },
-      onkeydown: (e) => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); if (!written.reportValidity()) return; model.click(); Array.from(/** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.orca-menu [aria-checked=true]'))).at(-1)?.focus() } } }) // Enter ends the name and goes on to the effort; it does not start the agent
+    const nameOf = (a) => o.agents.find((x) => x.id === a)?.name ?? a
+    // Enter ends what is written and goes on to `next`; it does not start the agent.
+    const field = (name, max, pattern, title, set, next) => h('input', { class: 'orca-other', 'aria-label': name, placeholder: name, maxlength: max, pattern, title, autocomplete: 'off', spellcheck: 'false', oninput: (e) => { set(e.target.value); show() },
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); if (e.target.reportValidity()) next().focus() } } })
+    const start = () => row.querySelector('.primary')
+    const written = field('Model name', 128, '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', 'Letters, digits and . : / @ + _ - [ ]', (x) => { pick().model = x }, () => level)
+    const level = field('Effort, optional', 32, '[A-Za-z][\\w\\-]*', 'Letters, digits, - and _', (x) => { pick().effort = x }, start)
+    const agentId = field('Agent id', 64, '[a-z0-9\\-]+', 'Lowercase letters, digits and -', (x) => { now.agent = x }, () => (model.hidden ? start() : model))
     const show = () => {
-      const { model: m, effort, other } = pick(), level = m && effort ? readable(effort) : ''
+      const p = pick(), { model: m, effort, other } = p ?? { model: '', effort: '', other: false }, says = m && effort ? readable(effort) : ''
       project.says(now.project?.name ?? 'Choose a project', '', drawn(FOLDER))
-      agent.says(now.agent.name, '', terminal())
-      model.says(other ? '' : m ? readable(m) : 'Default model', level)
-      if (other) model.setAttribute('aria-label', `Model and effort: ${[m || 'Other', level].filter(Boolean).join(' ')}`)
-      model.hidden = !now.agent.efforts
-      written.hidden = written.disabled = model.hidden || !other
-      written.required = other
-      if (written.value !== m) written.value = m
+      agent.says(now.byHand ? '' : nameOf(now.agent), '', terminal())
+      if (now.byHand) agent.setAttribute('aria-label', `Agent: ${now.agent || 'Other'}`)
+      model.says(other ? '' : m ? listed(m)?.name ?? m : 'Default model', other ? '' : says)
+      if (other) model.setAttribute('aria-label', `Model and effort: ${[m || 'Other', says].filter(Boolean).join(' ')}`)
+      model.hidden = !p
+      for (const [input, on, value] of /** @type {const} */ ([[written, other, m], [level, other, effort], [agentId, now.byHand, now.agent]])) {
+        input.hidden = input.disabled = !on
+        input.required = on && input !== level
+        if (input.value !== value) input.value = value
+      }
+      if (p && !answers.has(now.agent)) load(now.agent)
     }
     const prompt = h('textarea', { name: 'prompt', required: true, maxlength: 4096, 'aria-label': 'Prompt', spellcheck: 'false', value: was.prompt })
     prompt.setSelectionRange(0, 0)
+    const row = h('div', { class: 'orca-row' }, project, h('span', { class: 'orca-by' }, agentId, agent), h('span', { class: 'orca-model' }, written, level, model))
     show()
-    const row = h('div', { class: 'orca-row' }, project, agent, h('span', { class: 'orca-model' }, written, model))
-    const answer = modal(`Start an agent on ${id}`, h('div', { class: 'orca-ask' }, prompt, row), { ok: 'Start agent' })
+    const answer = modal(`Start an agent on ${id}`, h('div', { class: 'orca-ask' }, prompt, row, o.why && h('p', { class: 'orca-why' }, `${o.why} Until then, write the agent's id as Orca has it.`)), { ok: 'Start agent' })
     // The dialog's own buttons, where Orca has them: the one that sends, in the box.
     const form = row.closest('form')
     row.append(form.querySelector('[value=ok]'))
     form.querySelector('.dlg-actions').append(h('p', {}, 'It works in a new branch and worktree of that project, after its setup.'))
     form.addEventListener('submit', (e) => { if (e.submitter?.value === 'ok' && !now.project) { e.preventDefault(); project.click() } })
     if (!await answer) return
-    const { model: m, effort } = pick()
-    const chosen = { project: now.project.id, agent: now.agent.id, model: now.agent.efforts ? m : '', effort: now.agent.efforts && m ? effort : '', prompt: prompt.value }
+    const { model: m, effort } = pick() ?? { model: '', effort: '' }
+    const chosen = { project: now.project.id, agent: now.agent, model: m, effort: m ? effort : '', prompt: prompt.value }
     toast(`Starting an agent on ${id}…`)
     try {
       const r = await ask('agent.start', { task: id, ...chosen }, undefined, 120000)
@@ -421,7 +478,9 @@ dialog.dlg:has(.orca-ask) { width: min(640px, calc(100vw - 32px)); border-radius
 .dlg .orca-pill:is(:hover, [aria-expanded=true]) { background: var(--surface-2); color: var(--text); }
 .orca-pill .icon svg { width: 14px; height: 14px; }
 .orca-what { overflow: hidden; text-overflow: ellipsis; }
-.orca-model { display: flex; align-items: center; min-width: 0; margin-left: auto; }
+.orca-by, .orca-model { display: flex; align-items: center; min-width: 0; }
+.orca-model { margin-left: auto; }
+.orca-ask > .orca-why { margin: 6px 8px 4px; font-size: 12px; overflow-wrap: anywhere; }
 .orca-model .orca-what { color: var(--text); font-weight: 500; }
 .dlg .orca-other { field-sizing: content; min-width: 40px; max-width: 200px; height: 28px; padding: 0 4px 0 8px; border: 0; border-radius: 8px; background: none; font-size: 13px; font-weight: 500; }
 .dlg .orca-other:focus { background: var(--surface-2); outline: none; }
@@ -433,7 +492,16 @@ dialog.dlg:has(.orca-ask) { width: min(640px, calc(100vw - 32px)); border-radius
 .orca-menu [aria-checked=false] > .icon { visibility: hidden; }
 .orca-menu .lbl { display: flex; align-items: baseline; gap: 16px; }
 .ctx-menu.orca-menu .lbl small { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); }
-.orca-menu .ctx-head { max-width: 260px; }
+.orca-menu .ctx-head { max-width: 300px; overflow-wrap: anywhere; }
+.orca-models { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 60px; overflow-y: auto; }
+.orca-menu[style*=height] > .orca-models { flex-grow: 1; }
+.orca-menu:not([style*=height]) > .orca-models:has([role=status]) { min-width: 300px; min-height: 190px; }
+.orca-menu:has(> .orca-models) { overflow: hidden; }
+.orca-efforts { display: flex; flex-wrap: wrap; align-content: flex-start; flex: none; width: 0; min-width: 100%; height: 88px; overflow-y: auto; }
+.orca-efforts > .ctx-head { width: 100%; }
+.ctx-menu.orca-menu .orca-efforts > button { width: auto; gap: 0; padding: 5px 9px; }
+.ctx-menu.orca-menu .orca-efforts > button > .icon { display: none; }
+.ctx-menu.orca-menu .orca-efforts > [aria-checked=true] { background: var(--surface-2); font-weight: 600; }
 .orca-menu input { position: sticky; top: -4px; z-index: 1; flex: none; margin: -4px -4px 4px; padding: 9px 13px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; font-size: 13px; }
 .ctx-menu.orca-menu input:focus { outline: none; border-color: var(--border); }` }))
 

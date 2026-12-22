@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { agents } from './agents.mjs'
 import { approvals, approvedBy, writeAtomic } from './approvals.mjs'
+import { modelLists, stopTools } from './models.mjs'
 
 export const BOARD = 'kanvas.json'
 export const LAUNCHER = 'kanvas.kanvas'
@@ -279,7 +280,7 @@ async function readable(file) {
 }
 
 let stopApprovals = null, counter = null
-export function deactivate() { stopApprovals?.(); stopApprovals = null; clearInterval(counter); counter = null }
+export function deactivate() { stopTools(); stopApprovals?.(); stopApprovals = null; clearInterval(counter); counter = null }
 
 export default function activate(orca) {
   const call = (method, params) => orca.host.call(method, params)
@@ -462,6 +463,8 @@ export default function activate(orca) {
     const o = await started.options(await boardOf(input), input.workspace, input)
     return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
   })
+  const modelsOf = modelLists()
+  orca.panels.handle('agent.models', (input) => modelsOf(input?.agent))
   orca.panels.handle('agent.start', async (input) => started.start(await boardOf(input), input))
   orca.panels.handle('agent.state', async (input) => started.state(await boardOf(input)))
   orca.panels.handle('agent.open', async (input) => started.open(await boardOf(input), input))

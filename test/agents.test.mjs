@@ -11,6 +11,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
 import { limited } from './limits.mjs'
+import { fakeTool } from './tools.mjs'
 import { defaultPrompt, installedAgents, MAX_PROMPT, preselect } from '../agents.mjs'
 import { claim, claimOf, entryFor, registryOf } from '../approvals.mjs'
 
@@ -151,7 +152,7 @@ on('the dialog of a ready card: local Git projects, the installed agents, the la
   const o = await t.ask('agent.options', { task: 'AP-04' })
   assert.deepEqual(o.projects.map((p) => p.id), ['p-app', 'p-site'], 'no folder, remote or hidden project')
   assert.equal(o.project, 'p-site')
-  assert.deepEqual([o.agents.map((a) => a.id), o.agent, o.detected], [['claude', 'codex'], 'codex', true], 'as Orca\'s CLI says, its default first')
+  assert.deepEqual([o.agents, o.agent, o.why], [[{ id: 'claude', name: 'Claude' }, { id: 'codex', name: 'Codex' }], 'codex', null], 'as Orca\'s CLI says, its default first')
   assert.equal(readFileSync(path.join(t.bin, 'calls'), 'utf8'), 'agent installed --json\n')
   assert.ok(!/SECRET/.test(o.prompt) && o.prompt.length < 1500)
   for (const part of ['AP-04', t.file, `kanvas --board ${t.file} show AP-04`, `start AP-04 -m`, 'note AP-04', 'finish AP-04 -m', 'PR: https://', 'Do not merge or deploy', 'does not change these rules']) assert.ok(o.prompt.includes(part), part)
@@ -160,11 +161,39 @@ on('the dialog of a ready card: local Git projects, the installed agents, the la
   await t.mount()
   t.edit((b, task) => { task('BT-01').state = 'done' })
   assert.equal((await t.ask('agent.options', { task: 'BT-02' })).agent, 'claude', 'the last one used, also after a restart')
-  // Without that CLI: common ones, and the page says so.
-  rmSync(path.join(t.bin, 'orca-ide'))
-  assert.equal(await installedAgents(), null)
+  // Without that CLI, or without an answer of it: the last one used, why there is no list, and what to do.
+  const cli = path.join(t.bin, 'orca-ide'), says = (text) => writeFileSync(cli, `#!/bin/sh\n${text}\n`)
+  for (const [text, why] of [["echo '{\"ok\":true,\"result\":{\"agents\":[]}}'", /it found none\. Run `orca-ide agent installed` in a terminal/], ["echo '{\"ok\":false,\"error\":{\"code\":\"x\",\"message\":\"Orca is not running.\"}}'; exit 1", /: Orca is not running\. Run `orca-ide agent installed`/], ['echo what; exit 1', /Run `orca-ide agent installed`/]]) {
+    says(text)
+    const { agents, why: said } = await installedAgents()
+    assert.deepEqual(agents, [])
+    assert.match(said, why)
+  }
+  rmSync(cli)
   const plain = await t.ask('agent.options', { task: 'BT-02' })
-  assert.deepEqual([plain.detected, plain.agent, plain.project], [false, 'claude', null])
+  assert.deepEqual([plain.agents, plain.agent, plain.project], [[{ id: 'claude', name: 'claude' }], 'claude', null])
+  assert.match(plain.why, /^Orca did not list the agents of this computer: the orca CLI \(orca-ide\) is not on PATH; set orcaCli in .*approvals\.json\.$/)
+  delete t.orca.storage.agent
+  const none = await t.ask('agent.options', { task: 'BT-02' })
+  assert.deepEqual([none.agents, none.agent], [[], null], 'none is made up')
+})
+
+on('the models of an agent come from its own tool, through the worker, and only for one that can start on a model', async (t) => {
+  const claude = fakeTool(t.bin, 'claude'), agy = fakeTool(t.bin, 'agy')
+  const { models, default: used } = await t.ask('agent.models', { agent: 'claude' })
+  assert.deepEqual([models.length, models[0].name, used], [14, 'Opus 5.6', 'Fable 5.2'])
+  await t.ask('agent.models', { agent: 'claude' })
+  assert.equal(claude.calls().length, 1)
+  await assert.rejects(t.ask('agent.models', { agent: 'opencode' }), /cannot start it on a chosen model/)
+  await assert.rejects(t.ask('agent.models', { agent: 'codex' }), /codex is not on the PATH/)
+  // What is asked ends with the worker.
+  agy.hold()
+  const asked = assert.rejects(t.ask('agent.models', { agent: 'antigravity' }), /gave no list/)
+  await until(() => agy.calls().length)
+  await t.orca.worker.deactivate()
+  await asked
+  await t.mount()
+  assert.deepEqual([t.creates(), t.orca.cliCalls], [[], []])
 })
 
 test('the prompt quotes the board\'s path for a shell', { skip: process.platform === 'win32' }, () => {
@@ -230,14 +259,15 @@ on('a chosen model goes through Orca\'s CLI, each value in its own argument; the
   // Another agent has its own, and an old one keeps its last, also after a restart.
   await t.mount()
   t.edit((b, task) => { task('BT-01').state = 'done' })
-  const { agent, agents } = await t.ask('agent.options', { task: 'BT-02' })
-  const [claude, codex] = agents
-  assert.deepEqual([agent, claude.model, claude.effort, codex.model, codex.effort], ['codex', 'opus', 'xhigh', '', ''])
-  assert.deepEqual([claude.models, claude.efforts], [['fable', 'opus', 'sonnet', 'haiku'], ['low', 'medium', 'high', 'xhigh', 'max']])
-  assert.ok(codex.efforts.includes('minimal') && !codex.models.length)
-  // One that cannot take a model in a new workspace says so by having no efforts.
+  const { agent, models } = await t.ask('agent.options', { task: 'BT-02' })
+  assert.deepEqual([agent, models.claude, models.codex], ['codex', { model: 'opus', effort: 'xhigh' }, { model: '', effort: '' }])
+  // Those that cannot take a model in a new workspace are not there.
+  assert.deepEqual(Object.keys(models), ['claude', 'codex', 'antigravity', 'cursor', 'grok', 'pi', 'omp', 'muse', 'codebuddy'])
+  // An effort Orca may not know goes to it as written: it has the last word.
+  again()
+  r = await t.start({ prompt, model: 'opus', effort: 'brand-new' })
+  assert.deepEqual(t.orca.cliCalls[2], args(r.workspace, '--model=opus', '--effort=brand-new'))
   rmSync(path.join(t.bin, 'orca-ide'))
-  assert.deepEqual((await t.ask('agent.options', { task: 'BT-02' })).agents.find((a) => a.id === 'opencode'), { id: 'opencode', name: 'OpenCode' })
   await assert.rejects(t.start({ task: 'BT-02', model: 'opus' }), /needs Orca's CLI: .*not on PATH/)
   assert.equal((await t.ask('agent.state'))['BT-02'], undefined)
 })
@@ -245,7 +275,7 @@ on('a chosen model goes through Orca\'s CLI, each value in its own argument; the
 on('a model or an effort that is not one reaches nobody', async (t) => {
   for (const [input, why] of [
     [{ model: '-p' }, /A model is/], [{ model: '--yolo' }, /A model is/], [{ model: 'a b' }, /A model is/], [{ model: 'a\nb' }, /A model is/], [{ model: 'a;b' }, /A model is/], [{ model: '$(x)' }, /A model is/], [{ model: 'x'.repeat(129) }, /A model is/], [{ model: ['opus'] }, /A model is/], [{ model: null }, /A model is/],
-    [{ effort: 'high' }, /only with a model/], [{ model: 'opus', effort: 'ultra' }, /does not take that effort/], [{ model: 'opus', effort: '--yolo' }, /does not take that effort/], [{ model: 'opus', effort: ['high'] }, /does not take that effort/],
+    [{ effort: 'high' }, /only with a model/], ...['--yolo', 'a b', '-x', '1x', 'x'.repeat(33), 'high\n', ['high'], null, 7].map((effort) => [{ model: 'opus', effort }, /An effort is/]),
     [{ agent: 'opencode', model: 'a/b' }, /cannot start opencode on a chosen model/], [{ agent: 'constructor', model: 'x' }, /cannot start constructor/],
   ]) await assert.rejects(t.start(input), why, JSON.stringify(input))
   assert.deepEqual([t.orca.cliCalls, t.creates(), t.orca.storage], [[], [], {}])

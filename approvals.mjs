@@ -145,13 +145,22 @@ async function saveRegistry(board, reg) {
   await writeAtomic(registryOf(board), JSON.stringify(reg, null, 2) + '\n')
 }
 
+/** The first of these programs on PATH, or null. */
+export async function onPath(names) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter((d) => path.isAbsolute(d))) {
+    for (const n of names) if (await runnable(path.join(dir, n))) return path.join(dir, n)
+  }
+  return null
+}
+const runnable = async (file) => {
+  try { if (!(await fs.stat(file)).isFile()) return false; await fs.access(file, fs.constants.X_OK); return true } catch { return false }
+}
+
 /** The configured `orcaCli`, else `orca` or `orca-ide` from PATH. */
 export async function findCli(entry, names = CLI_NAMES) {
-  const candidates = entry.cli ? [entry.cli] : (process.env.PATH || '').split(path.delimiter).filter((d) => path.isAbsolute(d)).flatMap((d) => names.map((n) => path.join(d, n)))
-  for (const file of candidates) {
-    try { if ((await fs.stat(file)).isFile()) { await fs.access(file, fs.constants.X_OK); return file } } catch { /* next */ }
-  }
-  throw new Error(entry.cli ? `${entry.cli} is not an executable file` : `the orca CLI (${CLI_NAMES.join(' or ')}) is not on PATH; set orcaCli in ${configFile()}`)
+  const file = entry.cli ? (await runnable(entry.cli)) && entry.cli : await onPath(names)
+  if (file) return file
+  throw new Error(entry.cli ? `${entry.cli} is not an executable file` : `the orca CLI (${names.join(' or ')}) is not on PATH; set orcaCli in ${configFile()}`)
 }
 
 /** The one way out: `orca automations run --id <automation> --json`. Starts a run of the automation the config

@@ -10,6 +10,7 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | `orca-plugin.json` | The manifest (v2). |
 | `worker.mjs` | The plugin's worker: finds boards, reads and writes `kanvas.json` with the CLI's lock, images, the board menu, New board, Open Kanvas, the status bar item. |
 | `agents.mjs` | Agents started from a card: what the dialog offers, the launch, and each card's agent. |
+| `models.mjs` | How each agent's own tool is asked for its models and efforts, and how its answer is read. No model or level is written here. |
 | `approvals.mjs` | Optional agent approvals (docs/agents.md), and the agent's receiver CLI. |
 | `panel.tsx` | The **Kanvas** sidebar panel (Orca components). |
 | `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
@@ -65,12 +66,15 @@ orca plugin test .              # every test/*.test.mjs
   a launch cut short, a chosen model (the exact `orca worktree create` arguments, with a fake `orca-ide` program, and what
   each of its answers means), a slow project setup, a workspace without its agent, a board copied in two worktrees, closed
   terminals, approvals waiting or claimed, and with `KANVAS_PY` the prompt's own commands from another project.
+- `test/models.test.mjs`: the models and efforts of each agent, with stand-ins of the agents' tools (`test/tools.mjs`)
+  that say what the real ones say: each list, no list, garbage, errors, a login, too much output, one that hangs and what
+  it started, one question at a time, and what is kept.
 - `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
 - `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the
   worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
   approvals, the board menu, switching boards, New board, a hidden tab of a copied board that waits to be shown, a tab
   whose first read is lost while the plugin restarts (it recovers by itself, with Open Kanvas or with Try again; a tab
-  with its board open keeps its unsaved text), boards and images larger than a message, Start agent… and what a card
+  with its board open keeps its unsaved text), boards and images larger than a message, Start agent… (with models that come late, fail or are gone) and what a card
   shows of its agent (also in a tab that recovered) and its pull request. Skipped without Chromium.
 
 `test/limits.mjs` puts Orca's own limits on every request of these tests, which `orca/testing` does not have: 64 KiB in

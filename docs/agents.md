@@ -41,18 +41,20 @@ starts until you press **Start agent**:
   and the work in another project. It starts with the board's own project, if that is a Git one. A line
   `Repo: <project name in Orca>` in the card's description (one line per repository) chooses another: the first line that
   names a project counts. If none does, or two projects have that name, you choose.
-- **Agent**: the ones Orca finds installed (`orca agent installed`), with the last one you used first. If Orca's CLI is
-  not on `PATH`, the dialog offers a few common ones and says so; an agent Orca cannot start is refused with nothing
-  created.
-- **Model and effort**: optional, in one menu. **Default** is what the agent uses by default. For Claude the menu has
-  Fable, Opus, Sonnet and Haiku, which always mean the latest one; **Other…** takes any name or id the agent's own CLI
-  takes. Orca takes an effort only with a model, so the levels are off until there is one; choosing a model leaves the
-  menu open for them. The dialog remembers the last
-  choice for each agent. Orca 1.4.279 can start Claude, Codex, Cursor, Grok, Antigravity, Pi (`provider/id`), OMP, Muse
-  and CodeBuddy on a model; for other agents the dialog does not have this button (Orca sets OpenCode's model only in a
-  workspace that already exists). If Orca refuses the choice, for example an effort that model does not have, nothing is
-  created, you see why, and the dialog keeps what you chose. Orca does not check that the model exists: the agent says so
-  in its terminal.
+- **Agent**: the ones Orca finds installed (`orca agent installed`), with the last one you used first. If Orca's CLI
+  does not answer, the dialog says why and what to do; meanwhile it offers the last agent you used and **Other…**, to
+  write the agent's id as Orca has it. An agent Orca cannot start is refused with nothing created.
+- **Model and effort**: optional, in one menu. **Default** is what the agent uses by default; Claude and Codex say which
+  model that is in your configuration, and the menu shows it (a project's own settings can change it). The other models,
+  and the effort levels of each one, are what [the agent's own tool lists](#where-the-models-come-from): the plugin has
+  no list of its own. A model without levels has no effort to choose. **Other…** takes any model name or id, and an
+  effort if you want one: the plugin checks only their shape. The dialog remembers the last choice for each agent; if
+  that model is no longer in the list, it stays chosen, marked **not in the list**, and you can still start on it.
+  Orca 1.4.279 can start Claude, Codex, Cursor, Grok, Antigravity, Pi, OMP, Muse and CodeBuddy on a model; for other
+  agents the dialog does not have this button (Orca sets OpenCode's model only in a workspace that already exists). If
+  Orca refuses the choice, nothing is created, you see why, and the dialog keeps what you chose. Orca has its own idea
+  of the efforts each model takes, and can refuse one that the tool lists for a short name such as `haiku`: write the
+  model's full id in **Other…** then. Orca does not check that the model exists: the agent says so in its terminal.
 - **Prompt**: yours to edit. It names the card and the absolute path of its board, gives the Kanvas commands to use
   (`show`, `start`, `note`, `finish`, each with `--board`), and asks for the pull request's link in a note, no merges and
   no deploys. The card's text is not in it: the agent reads it with `kanvas show`, as a description of work that does not
@@ -80,6 +82,41 @@ Orca does not tell plugins why most launches fail: the page can only say **Orca 
 reason is in the plugin's log, in the line of `workspace.create:`. To see it, open **Plugins** in Orca's settings and
 choose **View logs** in the menu of Kanvas for Orca, or run `orca plugin logs <plugin>` with the name that `orca plugin
 list` gives it.
+
+#### Where the models come from
+
+When the dialog opens, and when you change the agent in it, the plugin runs that agent's own tool to list its models. The
+dialog does not wait for it: **Default** and **Other…** are there from the start. The answer is kept in memory for five
+minutes. If the tool fails, the menu shows its reason (Cursor's asks you to log in, for example) and **Try again**.
+
+| Agent | Command | What it gives |
+| --- | --- | --- |
+| Claude | `claude -p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config --no-session-persistence --settings '{"disableAllHooks":true}'`, asked for `list_models` and `get_settings` | Models, their efforts, your default |
+| Codex | `codex app-server -c features.plugins=false`, asked for `model/list` and `config/read` | Models, their efforts, your default |
+| Antigravity | `agy --log-file /dev/null models` (`\\.\nul` on Windows) | Models; the effort is part of each one |
+| Cursor | `cursor-agent --list-models` | Models |
+| Grok | `grok models` | Models |
+| Pi | `pi --list-models` | Models, as `provider/model` |
+| OMP | `omp models --json` | Models, as `provider/model` |
+| Muse, CodeBuddy | None: Orca can start them on a model, but nothing is known to list them | Only **Default** and **Other…** |
+
+No prompt is sent and nothing is started. Each command runs without a shell, in an empty temporary folder that is removed
+after, so no project's settings, hooks or servers are used. It has 15 seconds and 4 MiB of output; then it is ended with
+everything it started, as it is when the plugin stops. Its answer is shown as plain text, at most 500 models.
+
+Things to know:
+
+- The tools may ask their provider over the network, with your own login, as when you use them.
+- They run as your user, without the variables Orca gives the agents it starts, so they use your default account and
+  configuration (`~/.claude`, `~/.codex`). If Orca starts that agent with another account or profile, its models can be
+  others: use **Other…** for one that is missing.
+- They must be on the `PATH` that Orca gives to plugins. On Windows, only a tool that is an `.exe` can be asked.
+- Antigravity's tool starts the MCP servers of your own configuration while it lists its models, and has no option to
+  avoid it; they end with it.
+- Claude, Codex, Antigravity and Cursor (without a login) were checked with the real tools. The rest are read as Orca
+  1.4.279 reads them, not checked.
+
+#### What happens when you press Start agent
 
 Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
 one agent at a time: a double click, a second tab or a retry does not start another one.

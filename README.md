@@ -87,6 +87,7 @@ In folders you chose for a board, in its own folder, and in the plugin storage O
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
 | The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, its model and effort, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose, and the last model and effort for each. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When you confirm **Start agent…** |
+| A temporary folder, `kanvas-models-*` | Nothing: an agent's tool runs in it while it lists its models. Those tools keep their own files as usual | While **Start agent…** asks for the models; then it is removed |
 | `~/.kanvas-for-orca/` | Agent approvals: your config and, per configured board, a registry of approvals and claims | Only if you turn agent approvals on |
 | `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Only once your approvals config exists |
 
@@ -128,11 +129,17 @@ The board page runs in Orca's isolated editor frame under a strict Content Secur
 network and talks only to the plugin's worker. Links open in your browser, after Orca asks. The plugin does not look a
 pull request up: it only recognizes the shape of its address, and says nothing of its state.
 
-The plugin has no telemetry and makes no network requests. It runs only these commands, without a shell. The `orca` ones
-are Orca's own CLI:
+The plugin has no telemetry and makes no network requests of its own. It runs only these commands, without a shell; the
+agents' own tools among them may ask their provider over the network. The `orca` ones are Orca's own CLI:
 
 - `orca agent installed --json`, when you open the **Start agent…** dialog, to list the agents this computer has (the
   plugin API has no way to ask);
+- the chosen agent's own tool, when that dialog opens and when you change the agent in it, to list its models and effort
+  levels: `claude -p` (its control messages `list_models` and `get_settings`), `codex app-server` (`model/list` and
+  `config/read`), `agy models`, `cursor-agent --list-models`, `grok models`, `pi --list-models` or `omp models --json`.
+  The full commands and their limits are in [docs/agents.md](docs/agents.md#where-the-models-come-from). No prompt is
+  sent. Each one runs in an empty temporary folder, uses your own login, and may ask its provider over the network. From
+  your settings, only the name of your default model is kept, in memory for five minutes with the list;
 - `orca worktree create --repo=id:<project> --name=<workspace> --no-parent --agent=<agent> --model=<model>
   --effort=<effort> --surface=terminal --prompt=<prompt> --json` (and `--base-branch=<branch>` where Orca finds none),
   only when you press **Start agent** with a model chosen (the plugin API takes none), instead of `workspace.create`.
