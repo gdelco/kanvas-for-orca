@@ -33,14 +33,14 @@ on('each agent\'s list, as its own tool gives it: names, the efforts of each mod
   const claude = await ask('claude')
   assert.equal(claude.default, 'Fable 5.2', 'as its settings have it, not the one it recommends')
   assert.equal(claude.models.length, 14)
-  assert.deepEqual(claude.models[0], { id: 'opus', name: 'Opus 5.6', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] })
-  assert.deepEqual(claude.models.find((x) => x.name === 'Haiku 4.5'), { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', efforts: [] })
+  assert.deepEqual(claude.models[0], { id: 'claude-opus-5-6', name: 'Opus 5.6', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], aka: ['opus'] })
+  assert.deepEqual(claude.models.find((x) => x.name === 'Haiku 4.5'), { id: 'claude-haiku-4-5-20251001', name: 'Haiku 4.5', efforts: [], aka: [] })
   assert.deepEqual(claude.models.at(-1).efforts, ['low', 'medium', 'high', 'max'])
   const codex = await ask('codex')
   assert.equal(codex.default, 'GPT-6-Astra')
   assert.equal(codex.models.length, 9)
-  assert.deepEqual([codex.models[0], codex.models.at(-1)], [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] }, { id: 'gpt-5.5', name: 'GPT-5.5', efforts: ['low', 'medium', 'high', 'xhigh'] }])
-  assert.deepEqual(await ask('antigravity'), { models: [['gemini-4-neon-high', 'Gemini Neon (High)'], ['gemini-4-neon-low', 'Gemini Neon (Low)'], ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)']].map(([id, name]) => ({ id, name, efforts: [] })), default: null })
+  assert.deepEqual([codex.models[0], codex.models.at(-1)], [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], aka: [] }, { id: 'gpt-5.5', name: 'GPT-5.5', efforts: ['low', 'medium', 'high', 'xhigh'], aka: [] }])
+  assert.deepEqual(await ask('antigravity'), { models: [['gemini-4-neon-high', 'Gemini Neon (High)'], ['gemini-4-neon-low', 'Gemini Neon (Low)'], ['claude-opus-5-5-high', 'Claude Opus 5.5 (High)']].map(([id, name]) => ({ id, name, efforts: [], aka: [] })), default: null })
   const cursor = await ask('cursor')
   assert.deepEqual(cursor.models.map((x) => [x.id, x.name]), [['auto', 'Auto'], ['sonnet-5.6', 'Sonnet 5.6'], ['sonnet-5.6-thinking', 'Sonnet 5.6 (Thinking)'], ['plain-id', 'plain-id']])
   assert.deepEqual(ids(await ask('grok')), ['grok-9', 'grok-9-fast'])
@@ -74,6 +74,15 @@ on('the default of a person who chose none, or one that is not in the list', asy
   assert.equal((await modelLists()('codex')).default, 'my-own')
 })
 
+on('a Claude model is the exact version its row names, once, with the short names that mean it today', async (bin, ask) => {
+  const row = (value, displayName, resolvedModel) => ({ value, displayName, resolvedModel, supportsEffort: true, supportedEffortLevels: ['high'] })
+  fakeTool(bin, 'claude', claudeSays([row('new', 'New 9', 'claude-new-9'), row('best', 'Best (New 9)', 'claude-new-9'), row('claude-new-9', 'New 9 again', 'claude-new-9'), row('plain', 'Plain'),
+    row('flag', 'Flag', '--yolo'), row('spaced', 'Spaced', 'a b'), row('number', 'Number', 7), row('--bad', 'Bad name', 'claude-ok-1'), row('--bad', 'All bad', '--bad')], 'claude-new-9'))
+  const { models, default: used } = await ask('claude')
+  assert.deepEqual(models.map((x) => [x.id, x.name, x.aka]), [['claude-new-9', 'New 9', ['new', 'best']], ['plain', 'Plain', []], ['flag', 'Flag', []], ['spaced', 'Spaced', []], ['number', 'Number', []], ['claude-ok-1', 'Bad name', []]])
+  assert.equal(used, 'New 9')
+})
+
 on('no list: the tool\'s own reason, short, and never what it said in confidence', async (bin, ask) => {
   const cases = [
     ['cursor', 'cursor-agent', { fail: LOGIN }, /^Authentication required\. Run 'agent login'/],
@@ -104,7 +113,7 @@ on('what a tool says is short plain text of a known shape, and not without end',
   fakeTool(bin, 'claude', claudeSays([model('--yolo', 'Flag'), model('a b', 'Space'), model('x'.repeat(129), 'Long'), model(7, 'Number'), null, model('ok', `<b>\x1b[1mBold\x07</b>\n${'z'.repeat(200)}`, ['high', 'high', '--yolo', 'a b', 5, null, ...Array.from({ length: 40 }, (_, i) => `l${i}`)]), model('ok', 'Twice', []), model('odd', { a: 1 }, 'high')], ['x']))
   const { models: [ok, odd, ...more], default: used } = await ask('claude')
   assert.deepEqual([ok.id, ok.name.length, ok.name.startsWith('<b>Bold </b> zz'), ok.efforts.length, ok.efforts[0], ok.efforts[1]], ['ok', 80, true, 16, 'high', 'l0'])
-  assert.deepEqual([odd, more, used], [{ id: 'odd', name: 'odd', efforts: [] }, [], null])
+  assert.deepEqual([odd, more, used], [{ id: 'odd', name: 'odd', efforts: [], aka: [] }, [], null])
   fakeTool(bin, 'agy', Array.from({ length: 2000 }, (_, i) => `m-${i}\tModel ${i}\n`).join(''))
   assert.equal((await ask('antigravity')).models.length, 500)
   limits.bytes = 100000

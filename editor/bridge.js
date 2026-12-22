@@ -331,16 +331,19 @@
     const pick = () => picks.get(now.agent)
     // What each agent's own tool says: null while it is asked, { models, default }, or { error }. It may come late, so it
     // only adds: what the person chose, and where things are in an open menu, stay.
-    const answers = new Map()
+    const answers = new Map(), asking = new Map()
     let redraw = (/** @type {string} */ _) => {}
-    const load = async (a) => {
+    const load = (a) => { asking.set(a, asks(a)) }
+    const asks = async (a) => {
       answers.set(a, null)
       answers.set(a, await ask('agent.models', { agent: a }, undefined, 30000).catch((e) => ({ error: e.message })))
       show()
       redraw(a)
     }
-    const listed = (model, a = now.agent) => answers.get(a)?.models?.find((x) => x.id === model)
-    const levels = (model, p = pick()) => [...new Set([...(listed(model)?.efforts ?? []), ...(model === p.had.model && p.had.effort ? [p.had.effort] : [])])]
+    // The row of a model, also by another name its tool takes for it.
+    const listed = (model) => { const all = answers.get(now.agent)?.models ?? []; return all.find((x) => x.id === model) ?? all.find((x) => x.aka.includes(model)) }
+    const same = (a, b) => a === b || (!!listed(a) && listed(a) === listed(b))
+    const levels = (model, p = pick()) => [...new Set([...(listed(model)?.efforts ?? []), ...(same(model, p.had.model) && p.had.effort ? [p.had.effort] : [])])]
     const project = pill('Project', () => choices('projects', o.projects.map((p) => ({ label: [p.name, h('small', {}, p.path)], checked: p === now.project, run: () => { now.project = p; show() } }))))
     const agent = pill('Agent', () => choices('agents', [...o.agents.map((a) => ({ label: a.name, checked: !now.byHand && a.id === now.agent, run: () => { Object.assign(now, { agent: a.id, byHand: false }); show() } })),
       o.why && { label: 'Other…', checked: now.byHand, run: () => { if (!now.byHand) Object.assign(now, { agent: '', byHand: true }); show(); agentId.focus(); agentId.select() } }].filter(Boolean)))
@@ -353,12 +356,13 @@
         return btn
       }
       // A model leaves the menu open, as it is, to choose the effort in it; the effort closes it.
+      const byHand = () => p.other && !listed(p.model) // one that is in the list is its row, however it was written
       const choice = (x, note) => {
-        const btn = item([x.name, note && h('small', {}, note)], () => !p.other && p.model === x.id, () => {
+        const btn = item([x.name, note && h('small', {}, note)], () => !byHand() && same(p.model, x.id), () => {
           Object.assign(p, { model: x.id, other: false })
           if (x.id && !levels(x.id).includes(p.effort)) p.effort = ''
         })
-        btn.dataset.find = `${x.name} ${x.id}` // not the note
+        btn.dataset.find = [x.name, x.id, ...(x.aka ?? [])].join(' ') // not the note
         return btn
       }
       // The one it started with goes before a list that did not come yet, so that it stays where it is when the list comes.
@@ -367,7 +371,7 @@
         const said = answers.get(a), focus = [...options.children].indexOf(document.activeElement), top = options.scrollTop
         options.replaceChildren(...[h('div', { class: 'ctx-head' }, 'Model'), choice({ id: '', name: 'Default' }, said?.default),
           first && choice(listed(had.model) ?? { id: had.model, name: had.model }, said?.models?.length && !listed(had.model) && 'not in the list'),
-          ...(said?.models ?? []).filter((x) => !first || x.id !== had.model).map((x) => choice(x)),
+          ...(said?.models ?? []).filter((x) => !first || x !== listed(had.model)).map((x) => choice(x)),
           !said && h('div', { class: 'ctx-head orca-wait', role: 'status' }, `Asking ${nameOf(a)} for its models…`),
           said?.error && h('div', { class: 'ctx-head', role: 'status' }, `${nameOf(a)} gave no list of models: ${said.error}`),
           said?.error && h('button', { type: 'button', role: 'menuitem', onclick: () => { load(a); draw(); (options.querySelector('[aria-checked=true]') ?? options.querySelector('button')).focus() } }, drawn('<path d="M21 12a9 9 0 1 1-2.6-6.4L21 8M21 3v5h-5"/>'), h('span', { class: 'lbl' }, 'Try again'))].filter(Boolean))
@@ -377,12 +381,13 @@
         options.scrollTop = top
       }
       const box = known === null || known?.models?.length > 7 ? search('models', '.orca-models') : null
-      const other = item('Other…', () => p.other, () => { closeMenu(true); p.other = true; show(); written.focus(); written.select() })
+      const other = item('Other…', byHand, () => { closeMenu(true); p.other = true; show(); written.focus(); written.select() })
       let last = null
       const mark = () => {
-        let has = p.model && !p.other ? levels(p.model) : []
-        if (first && p.model === had.model) has = [...new Set([had.effort, ...has].filter(Boolean))] // it stays in its place too
-        const head = has.length ? 'Effort' : p.other ? 'Effort: write it next to the model' : !p.model ? 'Effort: choose a model first' : listed(p.model) ? `${listed(p.model).name} has no effort levels` : 'Effort: its levels are not known'
+        let has = p.model && !byHand() ? levels(p.model) : []
+        if (p.other && has.length && p.effort) has = [...new Set([...has, p.effort])]
+        if (first && !byHand() && same(p.model, had.model)) has = [...new Set([had.effort, ...has].filter(Boolean))] // it stays in its place too
+        const head = has.length ? 'Effort' : byHand() ? 'Effort: write it next to the model' : !p.model ? 'Effort: choose a model first' : listed(p.model) ? `${listed(p.model).name} has no effort levels` : 'Effort: its levels are not known'
         if (last !== `${head} ${has}`) {
           last = `${head} ${has}`
           const focus = [...efforts.children].indexOf(document.activeElement)
@@ -429,9 +434,10 @@
     form.querySelector('.dlg-actions').append(h('p', {}, 'It works in a new branch and worktree of that project, after its setup.'))
     form.addEventListener('submit', (e) => { if (e.submitter?.value === 'ok' && !now.project) { e.preventDefault(); project.click() } })
     if (!await answer) return
-    const { model: m, effort } = pick() ?? { model: '', effort: '' }
-    const chosen = { project: now.project.id, agent: now.agent, model: m, effort: m ? effort : '', prompt: prompt.value }
     toast(`Starting an agent on ${id}…`)
+    const { model: m, effort } = pick() ?? { model: '', effort: '' }
+    if (m) await asking.get(now.agent) // its list says which model a short name is
+    const chosen = { project: now.project.id, agent: now.agent, model: listed(m)?.id ?? m, effort: m ? effort : '', prompt: prompt.value }
     try {
       const r = await ask('agent.start', { task: id, ...chosen }, undefined, 120000)
       kept.delete(id)

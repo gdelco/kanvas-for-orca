@@ -13,7 +13,7 @@ export const MODEL_RE = /^[A-Za-z0-9][\w.:/@+[\]-]{0,127}$/
 export const EFFORT_RE = /^[A-Za-z][\w-]{0,31}$/
 /** For each question: how long it takes at most, and how much it says. An answer is kept `keepMs`. */
 export const limits = { ms: 15000, bytes: 4 << 20, keepMs: 5 * 60000 }
-const MAX_MODELS = 500, MAX_EFFORTS = 16
+const MAX_MODELS = 500, MAX_EFFORTS = 16, MAX_AKA = 4
 const WIN = process.platform === 'win32'
 const fail = (message) => Object.assign(new Error(message), { code: 'action_failed' })
 
@@ -25,9 +25,9 @@ const codexSaid = (out, id) => messages(out).find((m) => m.id === id && !m.metho
 
 /** The agents Orca 1.4.279 can start on a chosen model in a new workspace (no command says which; OpenCode takes one only
  *  in a workspace that exists), and how each one's tool is asked: `bin` with `args`; `send`, the lines it gets; `done`,
- *  for one that would go on after its answer. `read` gives { models: [{ id, name, efforts }], default }, where `default`
- *  is the model it uses when none is chosen, as its configuration has it: not the one it recommends. Without `bin`, there
- *  is no way to ask. */
+ *  for one that would go on after its answer. `read` gives { models: [{ id, name, efforts, aka }], default }: `aka` is
+ *  another name the tool takes for the same model, and `default` the model it uses when none is chosen, as its
+ *  configuration has it: not the one it recommends. Without `bin`, there is no way to ask. */
 export const TOOLS = {
   __proto__: null,
   claude: {
@@ -40,7 +40,8 @@ export const TOOLS = {
       if (said?.subtype === 'error') throw fail(String(said.error))
       const list = rows(said?.response?.models).filter((r) => r.value !== 'default' && r.disabled !== true)
       const used = claudeSaid(out, 'get_settings')?.response?.applied?.model
-      return { models: list.map((r) => ({ id: r.value, name: r.displayName, efforts: r.supportsEffort === true ? r.supportedEffortLevels : [] })), default: list.find((r) => r.resolvedModel === used)?.displayName ?? used }
+      // The exact version its row names, not the short name that today means it: Orca knows the efforts of the first.
+      return { models: list.map((r) => ({ id: isModel(r.resolvedModel) ? r.resolvedModel : r.value, aka: r.value, name: r.displayName, efforts: r.supportsEffort === true ? r.supportedEffortLevels : [] })), default: list.find((r) => r.resolvedModel === used)?.displayName ?? used }
     },
   },
   codex: {
@@ -72,17 +73,21 @@ export const TOOLS = {
   codebuddy: {},
 }
 
+const isModel = (x) => typeof x === 'string' && MODEL_RE.test(x)
+
 /** One short line of plain text, or ''. */
 const text = (x, max) => (typeof x === 'string' ? stripVTControlCharacters(x).replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim().slice(0, max) : '')
 
-/** What a tool's answer has that can be shown and launched. */
+/** What a tool's answer has that can be shown and launched, each model once. */
 function tidy(said) {
   const models = new Map()
-  for (const { id, name, efforts } of rows(said?.models)) {
-    if (models.size === MAX_MODELS) break
-    if (typeof id !== 'string' || !MODEL_RE.test(id) || models.has(id)) continue
+  for (const { id, name, efforts, aka } of rows(said?.models)) {
+    if (!isModel(id)) continue
+    const had = models.get(id), other = isModel(aka) && aka !== id ? [aka] : []
+    if (had) { had.aka = [...new Set([...had.aka, ...other])].slice(0, MAX_AKA); continue }
+    if (models.size === MAX_MODELS) continue
     const levels = (Array.isArray(efforts) ? efforts : []).filter((e) => typeof e === 'string' && EFFORT_RE.test(e))
-    models.set(id, { id, name: text(name, 80) || id, efforts: [...new Set(levels)].slice(0, MAX_EFFORTS) })
+    models.set(id, { id, name: text(name, 80) || id, efforts: [...new Set(levels)].slice(0, MAX_EFFORTS), aka: other })
   }
   return { models: [...models.values()], default: text(said?.default, 80) || null }
 }
@@ -170,7 +175,7 @@ async function ask({ bin, ...tool }) {
   } finally { await fs.rm(cwd, { recursive: true, force: true }).catch(() => {}) }
 }
 
-/** The models of an agent: { models: [{ id, name, efforts }], default }, or why not. An answer is kept for a few minutes,
+/** The models of an agent: { models: [{ id, name, efforts, aka }], default }, or why not. An answer is kept for a few minutes,
  *  a failure is not; whoever asks while a tool is being asked waits for that same answer. */
 export function modelLists() {
   const kept = new Map(), asking = new Map()

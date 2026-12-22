@@ -864,7 +864,7 @@ test('Start agent… on a ready card, its state and its pull request on the card
   writeFileSync(path.join(bin, 'orca-ide'), `#!/bin/sh
 if [ "$1" = worktree ]; then
   for a in "$@"; do case "$a" in --agent=*|--model=*|--effort=*) echo "$a" >> "${bin}/calls";; esac; done
-  echo '{"ok":false,"error":{"code":"invalid_argument","message":"Agent claude model haiku does not support effort high."}}'; exit 1
+  echo '{"ok":false,"error":{"code":"invalid_argument","message":"Agent claude model claude-haiku-5-5 does not support effort high."}}'; exit 1
 fi
 echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true},{"id":"codex","name":"Codex","default":false},{"id":"opencode","name":"OpenCode","default":false}]}}'\n`)
   chmodSync(path.join(bin, 'orca-ide'), 0o755)
@@ -1091,8 +1091,8 @@ echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":tr
     await pretty(first.prompt)
     // Orca refuses it: its reason, and the choice is still there.
     await t.click('dialog[open] button.primary')
-    await t.until(`document.body.innerText.includes('No agent was started on AP-04: Agent claude model haiku does not support effort high.')`, 'why the model was refused')
-    assert.equal(readFileSync(path.join(bin, 'calls'), 'utf8'), '--agent=claude\n--model=haiku\n--effort=high\n')
+    await t.until(`document.body.innerText.includes('No agent was started on AP-04: Agent claude model claude-haiku-5-5 does not support effort high.')`, 'why the model was refused')
+    assert.equal(readFileSync(path.join(bin, 'calls'), 'utf8'), '--agent=claude\n--model=claude-haiku-5-5\n--effort=high\n')
     assert.ok(await press('Start agent…'))
     await enter()
     await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog after the refusal')
@@ -1372,6 +1372,32 @@ test('Start agent…: models that come late, a tool that fails, a model no longe
     await t.key('Escape', 'Escape', 27)
     await open('Model and effort')
     assert.deepEqual((await items()).slice(0, 6), [': Model', 'Default', 'Opus 5.6', 'Fable 5.2', 'Sonnet 5.6', '✓ Haiku 5.5'], 'in its order the next time')
+    assert.ok(!(await t.evaluate(`document.querySelector('.orca-models').textContent`)).includes('not in the list'), 'remembered by its short name, it is that row')
+    // A short name written by hand is its row too, with its levels and the effort written.
+    await take('Other…')
+    await write('opus')
+    await write('brand-new', 'Effort, optional')
+    await open('Model and effort')
+    assert.deepEqual((await items()).slice(0, 3), [': Model', 'Default', '✓ Opus 5.6'])
+    assert.deepEqual((await items()).slice(-9), ['Other…', ': Effort', 'Default effort', 'Low', 'Medium', 'High', 'XHigh', 'Max', '✓ Brand-new'])
+    await t.key('Escape', 'Escape', 27)
+    // Each one is launched by the id of the list, also when Start agent is pressed before the list is there.
+    const sent = async (what) => {
+      writeFileSync(path.join(bin, 'calls'), '')
+      await t.evaluate(`document.querySelectorAll('.toast').forEach((x) => x.remove())`)
+      await t.click('dialog[open] button.primary')
+      await what?.()
+      await t.until(`document.body.innerText.includes('No agent was started')`, 'refused')
+      return readFileSync(path.join(bin, 'calls'), 'utf8')
+    }
+    assert.equal(await sent(), '--agent=claude\n--model=claude-opus-5-6\n--effort=brand-new\n')
+    assert.deepEqual(kept.models.claude, { model: 'claude-opus-5-6', effort: 'brand-new' })
+    claude.hold()
+    await start()
+    await choose('Model and effort', 'Other…')
+    await write('haiku')
+    await write('high', 'Effort, optional')
+    assert.equal(await sent(async () => { await sleep(300); assert.equal(readFileSync(path.join(bin, 'calls'), 'utf8'), ''); claude.release() }), '--agent=claude\n--model=claude-haiku-5-5\n--effort=high\n')
     assert.deepEqual([state.refused, state.problems, state.worker.refusals, state.worker.host.callsOf('workspace.create')], [[], [], [], []])
   } finally {
     limits.keepMs = 5 * 60000

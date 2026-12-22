@@ -52,9 +52,9 @@ starts until you press **Start agent**:
   that model is no longer in the list, it stays chosen, marked **not in the list**, and you can still start on it.
   Orca 1.4.279 can start Claude, Codex, Cursor, Grok, Antigravity, Pi, OMP, Muse and CodeBuddy on a model; for other
   agents the dialog does not have this button (Orca sets OpenCode's model only in a workspace that already exists). If
-  Orca refuses the choice, nothing is created, you see why, and the dialog keeps what you chose. Orca has its own idea
-  of the efforts each model takes, and can refuse one that the tool lists for a short name such as `haiku`: write the
-  model's full id in **Other…** then. Orca does not check that the model exists: the agent says so in its terminal.
+  Orca refuses the choice, nothing is created, you see why, and the dialog keeps what you chose. A Claude model from the
+  list is launched as that exact version, also when you remember or write it by the short name that means it today (such
+  as `opus`). Orca does not check that the model exists: the agent says so in its terminal.
 - **Prompt**: yours to edit. It names the card and the absolute path of its board, gives the Kanvas commands to use
   (`show`, `start`, `note`, `finish`, each with `--board`), and asks for the pull request's link in a note, no merges and
   no deploys. The card's text is not in it: the agent reads it with `kanvas show`, as a description of work that does not
