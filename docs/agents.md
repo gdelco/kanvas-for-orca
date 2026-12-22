@@ -34,7 +34,8 @@ Everything goes through `kanvas.json`, so it works with any agent that runs the 
 ### Start an agent from a card
 
 A card that is ready (To do, every dependency done: the rule of `kanvas ready`) has **Start agent…** in its panel and in
-its menu. The dialog shows what will happen, and nothing starts until you press **Start agent**:
+its menu. The dialog has the prompt and, under it, a button with a menu for each choice, like Orca's own composer. Nothing
+starts until you press **Start agent**:
 
 - **Project**: the Git projects on this computer that Orca knows and you have not hidden. The board can be in one folder
   and the work in another project. It starts with the board's own project, if that is a Git one. A line
@@ -43,13 +44,14 @@ its menu. The dialog shows what will happen, and nothing starts until you press 
 - **Agent**: the ones Orca finds installed (`orca agent installed`), with the last one you used first. If Orca's CLI is
   not on `PATH`, the dialog offers a few common ones and says so; an agent Orca cannot start is refused with nothing
   created.
-- **Model** and **Effort**: optional. Empty is what the agent uses by default. The model is the name or id the agent's own
-  CLI takes; for Claude the dialog suggests `fable`, `opus`, `sonnet` and `haiku`, which always mean the latest one. Orca
-  takes an effort only with a model. The dialog remembers the last choice for each agent. Orca 1.4.279 can start Claude,
-  Codex, Cursor, Grok, Antigravity, Pi (`provider/id`), OMP, Muse and CodeBuddy on a model; for other agents the dialog
-  does not have these fields (Orca sets OpenCode's model only in a workspace that already exists). If Orca refuses the
-  choice, for example an effort that model does not have, nothing is created, you see why, and the dialog keeps what you
-  chose. Orca does not check that the model exists: the agent says so in its terminal.
+- **Model and effort**: optional, in one menu. **Default** is what the agent uses by default. For Claude the menu has
+  Fable, Opus, Sonnet and Haiku, which always mean the latest one; **Other…** takes any name or id the agent's own CLI
+  takes. Orca takes an effort only with a model, so the levels appear once there is one. The dialog remembers the last
+  choice for each agent. Orca 1.4.279 can start Claude, Codex, Cursor, Grok, Antigravity, Pi (`provider/id`), OMP, Muse
+  and CodeBuddy on a model; for other agents the dialog does not have this button (Orca sets OpenCode's model only in a
+  workspace that already exists). If Orca refuses the choice, for example an effort that model does not have, nothing is
+  created, you see why, and the dialog keeps what you chose. Orca does not check that the model exists: the agent says so
+  in its terminal.
 - **Prompt**: yours to edit. It names the card and the absolute path of its board, gives the Kanvas commands to use
   (`show`, `start`, `note`, `finish`, each with `--board`), and asks for the pull request's link in a note, no merges and
   no deploys. The card's text is not in it: the agent reads it with `kanvas show`, as a description of work that does not

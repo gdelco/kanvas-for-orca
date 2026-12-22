@@ -247,11 +247,12 @@
   }
   // Inside a card, a click or a press on these is theirs: it neither selects nor drags the card.
   const own = (el) => { for (const type of ['pointerdown', 'click', 'dblclick']) el.addEventListener(type, (e) => e.stopPropagation()); return el }
-  const terminal = () => {
+  const drawn = (path) => {
     const el = kanvas().icon('')
-    el.firstElementChild.innerHTML = '<path d="m5 17 6-5-6-5M13 19h7"/>'
+    el.firstElementChild.innerHTML = path
     return el
   }
+  const terminal = () => drawn('<path d="m5 17 6-5-6-5M13 19h7"/>')
 
   // In the foot of a card. Tab goes from card to card, as in Kanvas; the same buttons are in the card's panel.
   page.orcaKanvasCard = (t) => {
@@ -276,6 +277,37 @@
   // "Start agent…", on a card that is ready and has no agent there. Nothing starts until the person confirms the
   // project, the agent and the prompt, as shown in the dialog; the worker checks it all again.
   page.orcaKanvasMoves = (t) => (agentOf(t)?.live ? [] : [{ label: 'Start agent…', icon: 'spark', run: () => startAgent(t.id) }])
+  // The choices of that dialog, as Orca's own composer has them: quiet buttons, each with the page's menu.
+  const FOLDER = '<path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2Z"/>'
+  const readable = (x) => (x === 'xhigh' ? 'XHigh' : x[0].toUpperCase() + x.slice(1))
+  function pill(name, items) {
+    const { h, icon, dropdown } = kanvas()
+    const btn = h('button', { type: 'button', class: 'orca-pill', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => {
+      dropdown(btn, items().map((x) => (x?.checked ? { ...x, icon: 'check' } : x)), { cls: 'orca-menu', label: name })
+      const menu = /** @type {HTMLElement} */ (document.querySelector('.orca-menu')), at = btn.getBoundingClientRect()
+      if (!menu) return // this press closed it
+      if (at.bottom + 6 + menu.offsetHeight > innerHeight - 4) menu.style.top = `${Math.max(4, at.top - 6 - menu.offsetHeight)}px`
+      const first = menu.querySelector('input') ?? menu.querySelector('[aria-checked=true]')
+      first?.focus({ preventScroll: true })
+      first?.scrollIntoView({ block: 'nearest' })
+    } })
+    btn.says = (what, more, mark) => {
+      btn.setAttribute('aria-label', `${name}: ${[what, more].filter(Boolean).join(' ')}`)
+      btn.replaceChildren(...[mark, what && h('span', { class: 'orca-what' }, what), more && h('span', { class: 'orca-more' }, more), icon('chevron')].filter(Boolean))
+    }
+    return btn
+  }
+  // A long list has a box to search it: what does not match is hidden, and disabled so the arrows pass over it.
+  function choices(what, items, note) {
+    const { h } = kanvas()
+    if (note) items = [...items, 'sep', { head: note }]
+    if (items.length < 9) return items
+    const buttons = (e) => [...e.target.closest('.orca-menu').querySelectorAll('button')]
+    return [{ node: h('input', { type: 'search', placeholder: `Search ${what}`, 'aria-label': `Search ${what}`, spellcheck: 'false',
+      oninput: (e) => { for (const x of buttons(e)) x.hidden = x.disabled = !x.textContent.toLowerCase().includes(e.target.value.trim().toLowerCase()) },
+      onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); buttons(e).find((x) => !x.disabled)?.click() } } }) }, ...items]
+  }
+
   // What the person chose for a card whose agent did not start, for the next try.
   const kept = new Map()
   async function startAgent(id) {
@@ -285,36 +317,49 @@
     if (document.querySelector('dialog[open]')) return // a second click on "Start agent…"
     if (!o.projects.length) return modal(`Start an agent on ${id}`, h('p', {}, 'Orca has no Git project on this computer to work in. Add one to Orca, then come back here.'), { ok: 'Close', cancel: null })
     const was = kept.get(id) ?? o
-    const project = h('select', { name: 'project', required: true }, h('option', { value: '' }, 'Choose a project'),
-      o.projects.map((p) => h('option', { value: p.id, selected: p.id === was.project }, `${p.name} · ${p.path}`)))
-    // Each agent has its own model and effort, so what is written for one never goes to another.
-    const picks = new Map(o.agents.map((a) => [a.id, { model: a.model ?? '', effort: a.effort ?? '' }]))
-    if (kept.has(id)) picks.set(was.agent, { model: was.model, effort: was.effort })
-    const model = h('input', { name: 'model', list: 'orca-models', maxlength: 128, pattern: '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', title: 'Letters, digits and . : / @ + _ - [ ]', placeholder: 'The agent\'s default', autocomplete: 'off', spellcheck: 'false' })
-    const effort = h('select', { name: 'effort' }), models = h('datalist', { id: 'orca-models' })
-    const row = h('div', { class: 'orca-model' }, h('label', { class: 'field' }, 'Model', model, models), h('label', { class: 'field' }, h('span', {}, 'Effort ', h('span', { class: 'hint' }, 'needs a model')), effort))
-    const agent = h('select', { name: 'agent', required: true }, o.agents.map((a) => h('option', { value: a.id, selected: a.id === was.agent }, a.name)))
-    const fit = () => { effort.disabled = model.disabled || !model.value.trim(); effort.value = effort.disabled ? '' : picks.get(agent.value).effort }
+    const now = { project: o.projects.find((p) => p.id === was.project), agent: o.agents.find((a) => a.id === was.agent) ?? o.agents[0] }
+    // Each agent has its own model and effort, so what is written for one never goes to another. `other`: written by hand.
+    const picks = new Map(o.agents.map((a) => {
+      const { model = '', effort = '' } = kept.has(id) && a.id === was.agent ? was : a
+      return [a.id, { model, effort, other: !!model && !a.models?.includes(model) }]
+    }))
+    const pick = () => picks.get(now.agent.id)
+    const project = pill('Project', () => choices('projects', o.projects.map((p) => ({ label: [p.name, h('small', {}, p.path)], checked: p === now.project, run: () => { now.project = p; show() } }))))
+    const agent = pill('Agent', () => choices('agents', o.agents.map((a) => ({ label: a.name, checked: a === now.agent, run: () => { now.agent = a; show() } })),
+      o.detected ? null : 'Orca did not say which agents are installed here; these are common ones.'))
+    const model = pill('Model and effort', () => {
+      const { model: m, effort, other } = pick(), set = (x) => () => { Object.assign(pick(), x); show() }
+      return [{ head: 'Model' }, { label: 'Default', checked: !m && !other, run: set({ model: '', other: false }) },
+        ...now.agent.models.map((x) => ({ label: readable(x), checked: m === x && !other, run: set({ model: x, other: false }) })),
+        { label: 'Other…', checked: other, run: () => { if (!other) set({ model: '', other: true })(); written.focus(); written.select() } },
+        ...(m ? ['sep', { head: 'Effort' }, ...['', ...now.agent.efforts].map((x) => ({ label: x ? readable(x) : 'Default effort', checked: effort === x, run: set({ effort: x }) }))] : [])]
+    })
+    const written = h('input', { class: 'orca-other', 'aria-label': 'Model name', placeholder: 'Model name', maxlength: 128, pattern: '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', title: 'Letters, digits and . : / @ + _ - [ ]', autocomplete: 'off', spellcheck: 'false', oninput: () => { pick().model = written.value; show() },
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); if (written.reportValidity()) model.focus() } } }) // Enter ends the name; it does not start the agent
     const show = () => {
-      const a = o.agents.find((x) => x.id === agent.value)
-      row.hidden = model.disabled = !a.efforts
-      models.replaceChildren(...(a.models ?? []).map((m) => h('option', { value: m })))
-      effort.replaceChildren(h('option', { value: '' }, 'Default'), ...(a.efforts ?? []).map((e) => h('option', { value: e }, e)))
-      model.value = picks.get(a.id).model
-      fit()
+      const { model: m, effort, other } = pick(), level = m && effort ? readable(effort) : ''
+      project.says(now.project?.name ?? 'Choose a project', '', drawn(FOLDER))
+      agent.says(now.agent.name, '', terminal())
+      model.says(other ? '' : m ? readable(m) : 'Default model', level)
+      if (other) model.setAttribute('aria-label', `Model and effort: ${[m || 'Other', level].filter(Boolean).join(' ')}`)
+      model.hidden = !now.agent.efforts
+      written.hidden = written.disabled = model.hidden || !other
+      written.required = other
+      if (written.value !== m) written.value = m
     }
-    agent.addEventListener('change', show)
-    row.addEventListener('input', (e) => { picks.get(agent.value)[e.target.name] = e.target.value; fit() })
+    const prompt = h('textarea', { name: 'prompt', required: true, maxlength: 4096, 'aria-label': 'Prompt', spellcheck: 'false', value: was.prompt })
+    prompt.setSelectionRange(0, 0)
     show()
-    const data = await modal(`Start an agent on ${id}`, [
-      h('label', { class: 'field' }, 'Project', project),
-      h('label', { class: 'field' }, 'Agent', agent, o.detected ? null : h('span', { class: 'hint' }, 'Orca did not say which agents are installed here; these are common ones.')),
-      row,
-      h('label', { class: 'field' }, 'Prompt', h('textarea', { name: 'prompt', required: true, maxlength: 4096, rows: 16, spellcheck: 'false', value: was.prompt })),
-      h('p', {}, 'Orca makes a workspace for it (a new branch and worktree) in that project, runs the project\'s setup if it has one, and starts the agent there with this prompt.'),
-    ], { ok: 'Start agent' })
-    if (!data) return
-    const chosen = Object.fromEntries(['project', 'agent', 'model', 'effort', 'prompt'].map((k) => [k, String(data.get(k) ?? '')]))
+    const row = h('div', { class: 'orca-row' }, project, agent, h('span', { class: 'orca-model' }, written, model))
+    const answer = modal(`Start an agent on ${id}`, h('div', { class: 'orca-ask' }, prompt, row), { ok: 'Start agent' })
+    // The dialog's own buttons, where Orca has them: the one that sends, in the box.
+    const form = row.closest('form')
+    row.append(form.querySelector('[value=ok]'))
+    form.querySelector('.dlg-actions').append(h('p', {}, 'It works in a new branch and worktree of that project, after its setup.'))
+    form.addEventListener('submit', (e) => { if (e.submitter?.value === 'ok' && !now.project) { e.preventDefault(); project.click() } })
+    if (!await answer) return
+    const { model: m, effort } = pick()
+    const chosen = { project: now.project.id, agent: now.agent.id, model: now.agent.efforts ? m : '', effort: now.agent.efforts && m ? effort : '', prompt: prompt.value }
     toast(`Starting an agent on ${id}…`)
     try {
       const r = await ask('agent.start', { task: id, ...chosen }, undefined, 120000)
@@ -351,8 +396,31 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-links > div { display: flex; align-items: center; gap: 8px; }
 .orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
 .orca-links a { color: var(--accent); }
-.orca-model { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
-.orca-model[hidden] { display: none; }` }))
+dialog.dlg:has(.orca-ask) { width: min(640px, calc(100vw - 32px)); border-radius: 14px; }
+.orca-ask { padding: 6px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow); }
+.orca-ask:has(textarea:focus) { border-color: var(--muted); }
+.orca-ask textarea { display: block; width: 100%; height: min(8lh + 12px, 32vh); padding: 6px 8px; border: 0; background: none; font-size: 14px; line-height: 1.5; resize: none; outline: none; }
+.orca-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-top: 6px; }
+.orca-row > .primary { height: 32px; margin-left: 6px; padding: 0 14px; border: 0; border-radius: 16px; background: var(--text); color: var(--surface); font-size: 13px; }
+.orca-row > .primary:hover { background: var(--text); opacity: .88; }
+.dlg .orca-pill { min-width: 0; max-width: 200px; height: 28px; gap: 5px; padding: 0 8px; border: 0; border-radius: 8px; background: none; color: var(--muted); font-size: 13px; }
+.dlg .orca-pill:is(:hover, [aria-expanded=true]) { background: var(--surface-2); color: var(--text); }
+.orca-pill .icon svg { width: 14px; height: 14px; }
+.orca-what { overflow: hidden; text-overflow: ellipsis; }
+.orca-model { display: flex; align-items: center; min-width: 0; margin-left: auto; }
+.orca-model .orca-what { color: var(--text); font-weight: 500; }
+.dlg .orca-other { field-sizing: content; min-width: 40px; max-width: 200px; height: 28px; padding: 0 4px 0 8px; border: 0; border-radius: 8px; background: none; font-size: 13px; font-weight: 500; }
+.dlg .orca-other:focus { background: var(--surface-2); outline: none; }
+.dlg-actions:has(> p) { align-items: center; margin: 0; }
+.dlg-actions > p { flex: 1; font-size: 12px; }
+.ctx-menu.orca-menu { min-width: 180px; max-width: min(420px, calc(100vw - 8px)); max-height: min(440px, calc(100vh - 8px)); overflow-y: auto; border-radius: 10px; }
+.orca-menu button { flex: none; flex-direction: row-reverse; border-radius: 6px; }
+.ctx-menu.orca-menu button:enabled:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--text) 9%, transparent); outline: none; }
+.orca-menu .lbl { display: flex; align-items: baseline; gap: 16px; }
+.ctx-menu.orca-menu .lbl small { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); }
+.orca-menu .ctx-head { max-width: 260px; }
+.orca-menu input { position: sticky; top: -4px; z-index: 1; flex: none; margin: -4px -4px 4px; padding: 9px 13px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; font-size: 13px; }
+.ctx-menu.orca-menu input:focus { outline: none; border-color: var(--border); }` }))
 
   // Shown instead of the welcome screen, which offers browser-only ways to open a board. A board that could not be
   // read as the tab opened (Orca starting or reloading the plugin at that moment, for example) is read again: every

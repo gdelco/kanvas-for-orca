@@ -4858,7 +4858,7 @@ function openMenu(x, y, items, target, { alignRight = false, role = "menu", labe
     else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && document.activeElement.type !== "range") move(e.key === "ArrowDown" ? 1 : -1);
   });
   menuEl.addEventListener("contextmenu", (e) => e.preventDefault());
-  document.body.append(menuEl);
+  (document.querySelector("dialog[open]") ?? document.body).append(menuEl);
   // Offset sizes leave out the scale of the opening animation.
   const r = { width: menuEl.offsetWidth, height: menuEl.offsetHeight };
   menuEl.style.left = `${Math.max(4, Math.min(alignRight ? x - r.width : x, innerWidth - r.width - 4))}px`;
@@ -5025,7 +5025,7 @@ async function orcaShowBoardMenu() {
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, icon, render: () => render(), showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, modal, toast, icon, dropdown, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {
   await refreshBoards();

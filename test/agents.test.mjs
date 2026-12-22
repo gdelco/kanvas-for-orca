@@ -581,7 +581,7 @@ on('an agent works from another project with the real Kanvas CLI: its commands r
   writeFileSync(bin, `#!/bin/sh\nexec python3 -I "${KANVAS_PY}" "$@"\n`)
   chmodSync(bin, 0o755)
   const sh = (line, extra = {}) => execFileSync('sh', ['-c', line], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: t.home, PYTHONDONTWRITEBYTECODE: '1', KANVAS_STATE_DIR: path.join(t.home, 'cli'), ...extra } })
-  const lines = prompt.split('\n').filter((l) => l.startsWith('- kanvas')).map((l) => l.slice(2))
+  const lines = [...prompt.matchAll(/`(kanvas .+?)`/g)].map((m) => m[1])
   assert.equal(lines.length, 4)
   // As the prompt has them, with nothing in the environment: a sandboxed agent may lose it.
   assert.match(sh(lines[0]), /Battery saver for long hikes/)
