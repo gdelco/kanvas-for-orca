@@ -1163,7 +1163,7 @@ const startedBy = (t) => (isObj(t.started) && typeof t.started.by === "string" &
 // Who works on a task in progress or did it, and when they last did something: tasks started before Kanvas
 // recorded starts name the author of their last note.
 function worker(t) {
-  const last = t.notes[t.notes.length - 1], by = startedBy(t) || (last && (last.by || "?"));
+  const last = orcaKanvasLast(t, startedBy(t)), by = startedBy(t) || (last && (last.by || "?"));
   const at = [isObj(t.started) && t.started.at, last && last.at].filter((x) => typeof x === "string" && x).sort().pop();
   return by ? { by, at, text: last ? last.text : `Started by ${by}` } : null;
 }
@@ -3952,7 +3952,7 @@ function fillPanel(panel, t) {
   const kids = dependents(t);
   const last = t.notes[t.notes.length - 1];
   // The block under the title shows the latest note of work under way or finished, and a proposal's open request for changes.
-  const top = (["doing", "review", "done"].includes(vs) ? last : vs === "proposed" ? changeRequest(t) : null) || null;
+  const top = (["doing", "review", "done"].includes(vs) ? orcaKanvasTop(t, openQuestion(t)) : vs === "proposed" ? changeRequest(t) : null) || null;
 
   const title = h("textarea", { class: "p-title", rows: 1, value: drafts.title ?? t.title, "aria-label": "Title", readonly: ro, spellcheck: "false" });
   title.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); focusPanel(); } if (e.key === "Escape") { title.value = t.title; focusPanel(); } });
@@ -4039,7 +4039,7 @@ function fillPanel(panel, t) {
       if (queued && !failed) {
         images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);
         noteBox.blur();
-        if (reply) orcaKanvasReplied(t);
+        orcaKanvasNoted(t, reply);
       }
     } catch (e) { toast(`Cannot add note: ${e.message}`, "error"); }
     finally {
@@ -4299,9 +4299,9 @@ async function sendBack(t, text = "") {
 // saved, so the human goes through the Review column one task after another. Undoing it comes back to the task.
 async function review(t, state, note = "", onFail = null) {
   const flow = ui.view === "board" && same(ui.selected, t.id), before = edits.undo[edits.undo.length - 1];
-  const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words) : words);
+  const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words, "back") : words);
   let failed = false;
-  const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, said, { onFail: (e) => { failed = true; if (onFail) onFail(e); } });
+  const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, back ? [said, orcaKanvasChoose(t, "back")] : said, { onFail: (e) => { failed = true; if (onFail) onFail(e); } });
   const entry = edits.undo[edits.undo.length - 1];
   if (!ok || !flow) return ok;
   await saveQueue;
@@ -4336,7 +4336,7 @@ async function askChanges(t, text = "") {
   ], { ok: "Ask for changes" });
   if (!data) return;
   const request = data.get("text").trim();
-  undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), orcaKanvasAsked(t, `Asked for changes to ${t.id}`), { onFail: () => askChanges(t, request) });
+  undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), [orcaKanvasTold(t, `Asked for changes to ${t.id}`, "note"), orcaKanvasChoose(t, "note")], { onFail: () => askChanges(t, request) });
 }
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -5026,7 +5026,7 @@ async function orcaShowBoardMenu() {
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, icon, dropdown, closeMenu, render: () => render(), showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, ago, modal, toast, icon, dropdown, closeMenu, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {
   await refreshBoards();

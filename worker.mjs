@@ -460,7 +460,7 @@ export default function activate(orca) {
     return reply
   })
   // Agents started from a card (agents.mjs). Only the dialog's confirmation in the editor asks for agent.start; the
-  // approvals of a board where the person chose an agent for each card in the panel start theirs in approvals.mjs.
+  // approvals of a board where the person chose an agent for each card start theirs in approvals.mjs.
   orca.panels.handle('agent.options', async (input) => {
     const o = await started.options(await boardOf(input), input.workspace, input)
     return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
@@ -548,35 +548,43 @@ export default function activate(orca) {
   // The panel's section on agent approvals: whether they are on, and the command an agent runs.
   orca.panels.handle('approvals.status', () => approved.status())
 
-  // Its section on who works on each board (auto.mjs). Only the panel changes that: never an editor, which shows
-  // what is written in a board.
-  const chosenBoard = async (input) => {
+  // Its section on who works on each board (auto.mjs), and the same on the board itself: an editor asks and changes that of its
+  // own board only, and it does so only when the person presses Save or Pause there. Nothing written in a board, a card or a
+  // repository gets here.
+  const inPanel = (panel) => panel.contributionId === 'boards'
+  const chosenBoard = async (input, panel) => {
+    if (!inPanel(panel)) return { id: input?.workspace, file: await fs.realpath(await boardOf(input)) }
     const b = (await boards()).find((x) => x.id === input?.board)
     if (!b) throw fail('action_failed', 'That board is no longer one of the Kanvas boards in Orca')
     return { ...b, file: await fs.realpath(path.join(b.path, BOARD)) }
   }
-  orca.panels.handle('auto.boards', async () => Promise.all((await boards()).map(async (b) => {
-    const file = await fs.realpath(path.join(b.path, BOARD))
-    const [{ settings, automation, hold }, { auto: _, ...cards }, board] = await Promise.all([approved.now(file), autos.cards(file), readable(file)])
-    // What happens now, and what could not start while its card still waits for an agent.
-    const todo = new Set(board?.tasks.filter((t) => t.state === 'todo').map((t) => t.id.toUpperCase()))
-    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c) || c.how || ['queued', 'unsent', 'sent', 'received'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
-    return { board: b.id, title: b.label, detail: b.detail, automation: !!automation, settings, hold, cards: rows.map(([id, { state, agent, why, how, error }]) => ({ id, state, agent, why: why ?? how ?? error ?? null })) }
-  })))
-  orca.panels.handle('auto.choices', async (input) => {
-    const o = await started.choices((await chosenBoard(input)).id)
+  orca.panels.handle('auto.boards', async (input, { panel }) => {
+    if (!inPanel(panel)) {
+      const { settings, automation, hold } = await approved.now((await chosenBoard(input, panel)).file)
+      return [{ automation: !!automation, settings, hold }]
+    }
+    return Promise.all((await boards()).map(async (b) => {
+      const file = await fs.realpath(path.join(b.path, BOARD))
+      const [{ settings, automation, hold }, { auto: _, ...cards }, board] = await Promise.all([approved.now(file), autos.cards(file), readable(file)])
+      // What happens now, and what could not start while its card still waits for an agent.
+      const todo = new Set(board?.tasks.filter((t) => t.state === 'todo').map((t) => t.id.toUpperCase()))
+      const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c) || c.how || ['queued', 'unsent', 'sent', 'received'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
+      return { board: b.id, title: b.label, detail: b.detail, automation: !!automation, settings, hold, cards: rows.map(([id, { state, agent, why, how, error }]) => ({ id, state, agent, why: why ?? how ?? error ?? null })) }
+    }))
+  })
+  orca.panels.handle('auto.choices', async (input, { panel }) => {
+    const o = await started.choices((await chosenBoard(input, panel)).id)
     return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
   })
-  // The bots of the person, with a `bot` also its chats, and the bot of the automation of a `board` in approvals.json.
-  orca.panels.handle('auto.bots', async (input) => {
+  // The bots of the person, with a `bot` also its chats, and the bot of the automation of that board in approvals.json.
+  orca.panels.handle('auto.bots', async (input, { panel }) => {
     const bots = await autos.bots(), bot = bots.find((b) => b.id === input?.bot)
-    const automation = input?.board ? (await approved.now((await chosenBoard(input)).file)).automation : null
+    const automation = !inPanel(panel) || input?.board ? (await approved.now((await chosenBoard(input, panel)).file)).automation : null
     return { bots, chats: bot ? await listChats(bot.id) : [], automation: automation && await botOf(automation).catch(() => null) }
   })
   orca.panels.handle('auto.set', async (input, { panel }) => {
-    if (panel.contributionId !== 'boards') throw fail('not_permitted', 'Only the Kanvas panel changes this')
-    const { board, ...change } = input ?? {}
-    await autos.set((await chosenBoard({ board })).file, change)
+    const { board, ...theirs } = input ?? {}, { workspace, launcher, ...own } = input ?? {}
+    await autos.set((await chosenBoard(input, panel)).file, inPanel(panel) ? theirs : own)
     return null
   })
 

@@ -112,7 +112,7 @@ on('refused, starting nothing: a card that is not ready, a project not offered, 
   t.edit((b, task) => { task('AP-04').state = 'doing' })
   await assert.rejects(t.start(), /no longer in To do/)
   assert.deepEqual(t.creates(), [])
-  assert.deepEqual(await t.ask('agent.state'), {})
+  assert.deepEqual(await t.cards(), {})
 })
 
 on('a chosen model goes through Orca\'s CLI, each value in its own argument; the choice is remembered for each agent', async (t) => {
@@ -249,7 +249,7 @@ on('a project where Orca knows no base branch: from the one of its main checkout
     prepare()
     for (const input of [opus, {}]) await assert.rejects(t.start(input), /does not know which branch to start from in app: .* not on a branch with commits/)
   }
-  assert.deepEqual([t.orca.cliCalls, t.creates(), await t.ask('agent.state')], [[], [], {}])
+  assert.deepEqual([t.orca.cliCalls, t.creates(), await t.cards()], [[], [], {}])
   git('checkout', '-q', 'development')
   assert.deepEqual(await bases(), ['development', 'development'])
   // Orca has its own: the project's setting, main, or the remote's. Then no other is given.
@@ -373,7 +373,7 @@ on('the workspace is there and its agent not yet, while Orca runs the project\'s
 on('Orca refuses: nothing was made, the card is as before and can try again', async (t) => {
   t.orca.create = async () => { throw hostError('action_failed', "this project's setup script needs a decision; pass setup: 'skip' or create it in Orca") }
   await assert.rejects(t.start(), /asks each time whether to run its setup script\. In Orca's settings for the project/)
-  assert.deepEqual(await t.ask('agent.state'), {})
+  assert.deepEqual(await t.cards(), {})
   t.orca.create = (p) => t.orca.made(p, true)
   assert.equal((await t.start()).error, null)
 })
@@ -466,7 +466,7 @@ on('a board copied in two worktrees: an agent started from the copy writes to th
     // Not the original's, nor the board of the project it works in.
     assert.equal((await t.orca.launched[0].env).KANVAS_BOARD, file)
     assert.equal((await t.ask('agent.state', two))['AP-04'].state, 'working')
-    assert.deepEqual(await t.ask('agent.state', one), {})
+    assert.deepEqual(await t.cards(one), {})
   } finally { for (const d of [first, second]) rmSync(d, { recursive: true }) }
 })
 
@@ -478,7 +478,7 @@ on('two boards with the same card ids keep their agents apart', async (t) => {
     t.orca.workspaces.push({ id: 'folder:other', kind: 'folder', name: 'other', path: other, projectId: 'p-other', branch: null, hostId: 'local' })
     await t.start()
     const there = { workspace: 'folder:other', launcher: 'other launcher' }
-    assert.deepEqual(await t.ask('agent.state', there), {})
+    assert.deepEqual(await t.cards(there), {})
     await t.start({ ...there, project: 'p-site' })
     assert.equal((await t.orca.launched[1].env).KANVAS_BOARD, path.join(other, 'kanvas.json'))
     assert.deepEqual([(await t.ask('agent.state'))['AP-04'].project, (await t.ask('agent.state', there))['AP-04'].project], ['app', 'site'])

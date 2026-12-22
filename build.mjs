@@ -36,15 +36,19 @@ export const PATCHES = [
     'server: "Synced with kanvas.json through Orca. Agent changes appear within a second.",'],
   ['const serveHint = (lead) => [lead, h("code", {}, "kanvas serve"), " in the project folder, or ",\n  h("code", {}, "python .agents/skills/kanvas/kanvas.py serve"), " if the command is not installed."];',
     'const serveHint = (lead) => ["Close this tab and open Kanvas again from Orca\'s status bar."];'],
+  // The block at the top of a card's panel has what the agent said last, and the card's foot its time: a note the person writes
+  // stays in the list, where they wrote it.
+  ['(["doing", "review", "done"].includes(vs) ? last :', '(["doing", "review", "done"].includes(vs) ? orcaKanvasTop(t, openQuestion(t)) :'],
+  ['const last = t.notes[t.notes.length - 1], by = startedBy(t) || (last && (last.by || "?"));', 'const last = orcaKanvasLast(t, startedBy(t)), by = startedBy(t) || (last && (last.by || "?"));'],
   // What the person writes on a card, for whoever works on the board (the Kanvas panel): a note or a reply, a card sent back
   // from Review, changes asked for. As approvals below, the save names the card; an edited note, or one an agent writes, does not.
   ['const queued = await commit(ops.note(t.id, v), {', 'const reply = openQuestion(t), queued = await commit(orcaKanvasWrote(t.id, ops.note(t.id, v)), {'],
   ['      if (queued && !failed) {\n        images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);\n        noteBox.blur();\n',
-    '      if (queued && !failed) {\n        images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);\n        noteBox.blur();\n        if (reply) orcaKanvasReplied(t);\n'],
+    '      if (queued && !failed) {\n        images.dispose(); noteBox.value = ""; drafts.note.delete(t.id);\n        noteBox.blur();\n        orcaKanvasNoted(t, reply);\n'],
   ['const said = document.createTextNode(moveWords(t.state, state)[0].replace("%", t.id));',
-    'const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words) : words);'],
-  ['const ok = await undoable(ops.state(t.id, seenOf(t), state, note), said,', 'const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, said,'],
-  ['undoable(ops.note(t.id, `${CHANGES} ${request}`), `Asked for changes to ${t.id}`, {', 'undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), orcaKanvasAsked(t, `Asked for changes to ${t.id}`), {'],
+    'const words = moveWords(t.state, state)[0].replace("%", t.id), back = state === "todo", said = document.createTextNode(back ? orcaKanvasTold(t, words, "back") : words);'],
+  ['const ok = await undoable(ops.state(t.id, seenOf(t), state, note), said,', 'const move = ops.state(t.id, seenOf(t), state, note), ok = await undoable(back ? orcaKanvasWrote(t.id, move) : move, back ? [said, orcaKanvasChoose(t, "back")] : said,'],
+  ['undoable(ops.note(t.id, `${CHANGES} ${request}`), `Asked for changes to ${t.id}`, {', 'undoable(orcaKanvasWrote(t.id, ops.note(t.id, `${CHANGES} ${request}`)), [orcaKanvasTold(t, `Asked for changes to ${t.id}`, "note"), orcaKanvasChoose(t, "note")], {'],
   // Explicit approvals (the Approve button and A key; Approve all / Approve N): their change carries the task ids,
   // and the save sends them in a header so the worker can tell an approval from any other write. Their words also say
   // what the approval starts by itself on this board (orcaKanvasThen). Drag, "Move to",
@@ -80,7 +84,7 @@ export const PATCHES = [
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, icon, dropdown, closeMenu, render: () => render(), showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, ago, modal, toast, icon, dropdown, closeMenu, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {`],
   // A menu of a dialog goes in it: outside, an open dialog covers it and takes its clicks.

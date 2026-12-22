@@ -152,22 +152,39 @@
   // only a note.
   page.orcaKanvasWrote = (id, fn) => Object.assign((b) => fn(b), { orcaKanvasWrote: id })
 
-  // What comes of it, after the words of that action: whoever works on the board (the Kanvas panel) is told, or why not.
-  page.orcaKanvasTold = (/** @type {any} */ t, /** @type {string} */ said) => {
-    const now = agents?.auto, a = agents?.[t.id.toUpperCase()], who = now?.bot ?? 'Its agent'
-    if (!now) return said
-    const none = now.bot ? null : !a || a.why || ['failed', 'lost'].includes(a.state) ? 'no agent was started here on this card' : a.state === 'removed' ? 'the workspace of its agent is gone' : null
-    return `${said}. ${none ? `Nobody is told: ${none}` : now.hold ? `${who} is not told yet: ${now.hold}` : now.bot ? `${who} is told in a few seconds` : `${who} goes on with it ${a.state === 'done' || a.state === 'closed' || a.ended ? 'in a few seconds' : 'when its turn ends'}`}`
+  // The block at the top of a card's panel: what an agent said last, never what the person wrote, which stays in the list, with
+  // a question they answered above its answer.
+  const byAgent = (n) => n.by !== 'human'
+  page.orcaKanvasTop = (t, asks) => { const n = t.notes.findLast(byAgent); return n && (n === asks || !String(n.text || '').startsWith('Question:')) ? n : null }
+  // The note whose time the card gives next to `by`, who works on it: the agent's own.
+  page.orcaKanvasLast = (t, by) => (by === 'human' ? null : t.notes.findLast(byAgent)) ?? (by && by !== 'human' ? null : t.notes.at(-1))
+  // The person had the last word on a card where an agent works.
+  const yours = (t) => { const last = t.notes.at(-1); return ['doing', 'review'].includes(t.state) && last?.by === 'human' && (t.started?.by ? t.started.by !== 'human' : t.notes.some(byAgent)) ? last : null }
+
+  // What comes of what the person writes on a card ('note', 'reply', or 'back' from Review): who is told, or that nobody is
+  // and why (`none`). Null when they said that nobody works here: they know.
+  const heard = (/** @type {any} */ t, /** @type {string} */ kind) => {
+    const now = agents?.auto, a = agents?.[t.id.toUpperCase()]
+    if (!now || (now.who === 'nobody' && now.chosen)) return null
+    const none = now.bot ? null : now.who === 'nobody' ? (now.automation ? `${now.automation} only hears what you approve` : '')
+      : kind === 'note' ? 'an agent only hears replies, and cards you send back' : !a || a.why || ['failed', 'lost'].includes(a.state) ? 'no agent was started here on this card' : a.state === 'removed' ? 'the workspace of its agent is gone' : null
+    if (none != null) return { none: true, says: `Nobody is told${none && `: ${none}`}` }
+    const who = now.bot ?? 'Its agent'
+    return { says: now.hold ? `${who} is not told yet: ${now.hold}` : now.bot ? `${who} is told in a few seconds` : `${who} goes on with it ${a.state === 'done' || a.state === 'closed' || a.ended ? 'in a few seconds' : 'when its turn ends'}` }
   }
-  // On a proposal, which no agent has yet: only a bot hears it.
-  page.orcaKanvasAsked = (t, said) => (agents?.auto?.bot ? page.orcaKanvasTold(t, said) : said)
-  page.orcaKanvasReplied = (t) => { if (agents?.auto) kanvas().toast(`${page.orcaKanvasTold(t, `Replied to ${t.id}`)}.`) }
+  // It goes after the words of that action, with a way to choose somebody when nobody is told.
+  page.orcaKanvasTold = (/** @type {any} */ t, /** @type {string} */ said, /** @type {string} */ kind) => [said, heard(t, kind)?.says].filter(Boolean).join('. ')
+  page.orcaKanvasChoose = (t, kind) => heard(t, kind)?.none && kanvas().h('button', { type: 'button', class: 'link', onclick: (e) => { e.target.closest('.toast').remove(); chooseWho() } }, 'Choose who…')
+  page.orcaKanvasNoted = (t, reply) => {
+    const { h, toast } = kanvas(), kind = reply ? 'reply' : 'note'
+    if (heard(t, kind)) toast([h('span', { class: 'msg' }, `${page.orcaKanvasTold(t, reply ? `Replied to ${t.id}` : `Note saved on ${t.id}`, kind)}.`), page.orcaKanvasChoose(t, kind)], '', 6000)
+  }
 
   // Where a bot is told what a person approves, or an agent starts on each card (the Kanvas panel), what is about to happen
   // goes with the words of that Approve, whose Undo is there. `unmet` is the page's own: the dependencies of a card that are not done.
   page.orcaKanvasThen = (/** @type {any[]} */ tasks, /** @type {(t: any) => string[]} */ unmet, /** @type {string} */ said) => {
     const now = agents?.auto
-    if (!now || now.automation) return said
+    if (!now || now.who === 'nobody' || now.automation) return said
     const agentsStart = (n) => (n === 1 ? '1 agent starts' : `${n} agents start`), wait = (n, what) => n > 0 && `${n} ${n === 1 ? 'waits' : 'wait'} for ${what}`
     const blocked = tasks.filter((t) => unmet(t).length).length, first = Math.min(tasks.length - blocked, now.free), [t] = tasks
     const then = now.bot ? (now.hold ? `${now.bot} is not told yet: ${now.hold}` : blocked === tasks.length ? `${now.bot} is told once ${tasks.length > 1 ? 'the cards they wait for are' : `${unmet(t).join(', ')} ${unmet(t).length > 1 ? 'are' : 'is'}`} done` : [`${now.bot} is told in a few seconds`, wait(blocked, 'other cards')].filter(Boolean).join('; '))
@@ -291,13 +308,14 @@
 
   // In the foot of a card. Tab goes from card to card, as in Kanvas; the same buttons are in the card's panel.
   page.orcaKanvasCard = (t) => {
-    const { h } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
+    const { h, ago } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
     return [
       a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), h('span', {}, wordOf(a))) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), wordOf(a)))),
       pr && own(h('a', { class: 'orca-chip', tabindex: -1, draggable: 'false', href: pr.href, title: pr.href, 'aria-label': pr.says }, `${pr.label}${more.length ? ` +${more.length}` : ''}`)),
+      yours(t) && h('span', { class: 'orca-yours', title: `The last note is yours:\n${yours(t).text}` }, `You · ${ago(yours(t).at).replace(/ ago$|^just /, '')}`),
     ]
   }
-  page.orcaKanvasSays = (t) => { const a = agentOf(t), [pr] = requests(t); return [a && `agent ${wordOf(a).toLowerCase()}`, pr?.says].filter(Boolean).join(', ') || null }
+  page.orcaKanvasSays = (t) => { const a = agentOf(t), [pr] = requests(t); return [a && `agent ${wordOf(a).toLowerCase()}`, pr?.says, yours(t) && 'the last note is yours'].filter(Boolean).join(', ') || null }
 
   // In the card's panel, under where the task stands.
   page.orcaKanvasPanel = (t) => {
@@ -486,17 +504,103 @@
     showAgents()
   }
 
+  // Who works on this board, always in its header, and a click to choose: what the Kanvas panel sets too.
+  const robot = () => drawn('<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4M9 13v2M15 13v2"/>')
+  function showCrew() {
+    const now = agents?.auto, brand = document.querySelector('header.top > .brand')
+    if (!now || !brand) return
+    const { h, icon } = kanvas(), { automation, bot } = now, theirs = automation && (automation === 'the automation' ? 'Automation' : automation)
+    let btn = /** @type {HTMLElement | null} */ (document.getElementById('orca-crew'))
+    if (!btn) brand.after(btn = h('button', { type: 'button', id: 'orca-crew', 'aria-haspopup': 'dialog', onclick: () => chooseWho() }))
+    const who = theirs ? (!bot ? theirs : bot === automation ? bot : `${theirs} + ${bot}`) : bot ?? (now.who === 'agent' ? 'Agent per card' : 'Nobody')
+    const more = [theirs && !bot && 'approvals only', now.paused && 'paused'].filter(Boolean).join(', ')
+    const rest = 'Your notes, replies and cards you send back'
+    btn.dataset.tip = `${theirs ? `${automation === 'the automation' ? 'An automation' : automation} hears what you approve here. ${rest} go to ${bot ?? 'nobody'}.` : bot ? `${bot} hears what you approve, reply, send back or write here.` : now.who === 'agent' ? 'An agent starts on each card you approve here.' : 'Nobody hears what you do here: approving only approves.'}${now.hold ? ` Now it waits: ${now.hold}.` : ''} Click to choose.`
+    btn.setAttribute('aria-label', `Who works on this board: ${[who, more].filter(Boolean).join(', ')}`)
+    btn.classList.toggle('orca-nobody', now.who === 'nobody' && !theirs)
+    btn.classList.toggle('orca-long', `${who} ${more}`.length > 12)
+    btn.replaceChildren(robot(), h('span', { class: 'orca-what' }, who, more && h('small', {}, h('i', {}, ' · '), more)), icon('chevron'))
+  }
+
+  // Only the person's own press on Save or Pause in this dialog changes it.
+  async function chooseWho() {
+    const { h, modal, toast } = kanvas()
+    let mine
+    try { [mine] = await ask('auto.boards', {}) } catch (e) { return toast(`Could not read who works on this board: ${e.message}`, 'error') }
+    if (document.querySelector('dialog[open]')) return
+    const { settings: s, automation } = mine, now = { who: s.who, bot: s.bot, chat: s.chat }
+    const change = async (settings, said) => {
+      try { await ask('auto.set', settings); toast(said()) } catch (e) { toast(`Nothing was changed: ${e.message}`, 'error') }
+      showAgents()
+    }
+    // The bots, and the chats of the one chosen: { bots, chats, automation }, or { error }; null while Orca is asked.
+    let list = null, asked = 0
+    const load = async () => {
+      const n = ++asked, said = await ask('auto.bots', now.bot ? { bot: now.bot.id } : {}).catch((e) => ({ error: e.message }))
+      if (n !== asked) return
+      list = said
+      show()
+    }
+    const pickBot = (b) => {
+      if (b.id !== now.bot?.id) Object.assign(now, { bot: { id: b.id, name: b.name }, chat: b.id === s.bot?.id ? s.chat : null })
+      load()
+      show()
+    }
+    const bot = pill('Bot', () => choices('bots', (list?.bots ?? []).map((b) => ({ label: [b.name, b.paused && h('small', {}, 'paused')], checked: b.id === now.bot?.id, run: () => pickBot(b) }))))
+    const chat = pill('Chat', () => choices('chats', [{ id: null, title: 'New chat' }, ...(list?.chats ?? [])].map((c) => ({ label: c.title, checked: c.id === now.chat, run: () => { now.chat = c.id; show() } }))))
+    const why = h('p', { class: 'orca-why', role: 'status' }), row = h('div', { class: 'orca-row' }, bot, chat), leaves = h('p', { class: 'orca-why' })
+    const show = () => {
+      const picked = now.who === 'bot'
+      if (picked && !now.bot && list?.automation) return pickBot(list.automation)
+      const gone = now.bot && list?.bots && !list.bots.some((b) => b.id === now.bot.id)
+      why.textContent = !picked ? '' : !list ? 'Asking Orca for your bots…' : list.error ? `Orca did not list your bots: ${list.error}` : gone ? `${now.bot.name} is no longer in Orca.` : list.bots.length ? '' : 'You have no bots in Orca yet. Make one there, then come back here.'
+      row.hidden = !picked || (!now.bot && !list?.bots?.length)
+      bot.says(now.bot?.name ?? 'Choose a bot', '', robot())
+      chat.hidden = !now.bot
+      chat.says(now.chat === null ? 'New chat' : list?.chats?.find((c) => c.id === now.chat)?.title ?? 'This board\'s chat')
+      leaves.textContent = s.who === 'nobody' || (now.who === s.who && now.bot?.id === s.bot?.id) ? '' : now.who === 'bot' && s.who === 'bot' ? `What waits for ${s.bot.name} goes to ${now.bot.name}. What ${s.bot.name} already has goes on.` : `${s.who === 'bot' ? `What ${s.bot.name} already has goes on` : 'Agents already working go on'}. What still waits here goes to nobody.`
+    }
+    const option = (value, label, note, ...more) => {
+      const input = h('input', { type: 'radio', name: 'who', value, onchange: () => { now.who = value; if (value === 'bot' && !list) load(); show() } })
+      input.checked = now.who === value
+      return h('div', { class: 'orca-option' }, h('label', {}, input, h('span', {}, h('b', {}, label), h('small', {}, note))), more)
+    }
+    const name = agents?.auto?.automation ?? 'the automation', Name = name[0].toUpperCase() + name.slice(1)
+    const answer = modal(automation ? 'Who hears the rest' : 'Who works on this board', [
+      automation && h('p', {}, `${Name} already hears what you approve here, through an Orca automation. It does not hear your notes, your replies or the cards you send back. Who does?`),
+      h('div', { class: 'orca-options', role: 'radiogroup', 'aria-label': automation ? 'Who hears the rest' : 'Who works on this board' },
+        option('nobody', 'Nobody', automation ? 'They stay on the card.' : 'Approving only approves. Start agent… is always there.'),
+        option('bot', 'A bot', automation ? 'It gets them as messages, in one chat of this board.' : 'It is told what you approve, reply, send back or write here. It decides, and starts its own agents.', row, why),
+        s.who === 'agent' && option('agent', 'An agent for each card', 'It starts when you approve the card. Its project, model and limit are in the Kanvas panel, at the side.')),
+      leaves,
+    ], { ok: 'Save' })
+    const form = row.closest('form')
+    if (s.who !== 'nobody') {
+      form.querySelector('.dlg-actions').append(h('span', { class: 'spacer' }), h('button', { type: 'button', title: s.paused ? null : 'What you do here waits until you resume', onclick: () => {
+        form.closest('dialog').close()
+        change({ paused: !s.paused }, () => (s.paused ? 'Resumed' : 'Paused: what you do here waits'))
+      } }, s.paused ? 'Resume' : 'Pause'))
+    }
+    form.addEventListener('submit', (e) => { if (e.submitter?.value === 'ok' && now.who === 'bot' && !now.bot) { e.preventDefault(); if (!row.hidden) bot.click() } })
+    if (now.who === 'bot' || automation) load()
+    show()
+    if (!await answer) return
+    await change(now.who === 'bot' ? now : { who: now.who }, () => (now.who === 'bot' ? `${now.bot.name} hears ${automation ? 'the rest' : 'what you do here'} from now on` : now.who === 'agent' ? 'An agent works on each card you approve' : automation ? 'Nobody hears the rest' : 'Nobody hears what you do here'))
+  }
+
   // Read again when the worker says an agent changed and, while one is there, every few seconds: a closed terminal or a
   // removed workspace sends no event. Also until the first answer, which a worker that restarts loses.
   let looks = 0
   async function showAgents() {
     const look = ++looks, now = await ask('agent.state', {}).catch(() => null)
+    if (document.readyState === 'loading') await new Promise((r) => document.addEventListener('DOMContentLoaded', r, { once: true })) // the page's script is still to run
     if (!now || look !== looks || JSON.stringify(now) === JSON.stringify(agents)) return
     agents = now
+    showCrew()
     if (document.querySelector('.board-title')) kanvas()?.render()
   }
   orca.plugin.on?.('agents', () => { if (workspace) showAgents() })
-  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || agents.auto || Object.values(agents).some((a) => a.live || a.linked || a.why))) showAgents() }, 5000)
+  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || agents.auto?.who !== 'nobody' || Object.values(agents).some((a) => a.live || a.linked || a.why))) showAgents() }, 5000)
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
 .orca-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; line-height: 16px; white-space: nowrap; text-decoration: none; }
 .card-foot:has(.orca-chip) { gap: 6px; }
@@ -504,6 +608,31 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-working { border-color: var(--doing); }
 .orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
 .orca-chip > span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+.orca-yours { flex: none; color: var(--text); }
+#orca-crew { flex: 0 9 auto; min-width: 0; max-width: 260px; height: 30px; gap: 5px; padding: 0 7px; }
+#orca-crew .orca-what { text-align: left; }
+#orca-crew i { font-style: normal; }
+#orca-crew small { font-size: inherit; color: var(--muted); }
+#orca-crew.orca-nobody { color: var(--muted); }
+#orca-crew .icon svg { width: 15px; height: 15px; }
+#orca-crew .icon:last-child svg { width: 12px; height: 12px; }
+@media (max-width: 1150px), (pointer: coarse) and (max-device-width: 480px), (pointer: coarse) and (max-device-height: 480px) { #orca-crew { order: 1; } }
+@media (max-width: 1590px) { header.top:has(.orca-long) :is(.seg, #display) .lbl { display: none; } }
+@media (max-width: 640px), (pointer: coarse) { #orca-crew { height: 40px; padding: 0 4px; } }
+@media (max-width: 640px) { .brand { flex-basis: auto; } #orca-crew small { display: block; font-size: 11px; line-height: 1.2; } #orca-crew i { display: none; } }
+.toast .msg:has(.link) { -webkit-line-clamp: 4; }
+.orca-options { display: flex; flex-direction: column; gap: 2px; }
+.orca-option { padding: 8px 10px; border: 1px solid transparent; border-radius: 10px; }
+.orca-option:has(:checked) { border-color: var(--border-strong); background: var(--surface-2); }
+.orca-option label { display: flex; align-items: baseline; gap: 10px; cursor: pointer; }
+.orca-option input { flex: none; margin: 0; accent-color: var(--text); translate: 0 2px; }
+.orca-option b { display: block; font-weight: 600; }
+.orca-option small { color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.orca-option .orca-row { margin: 6px 0 0 16px; }
+.dlg .orca-option .orca-pill { color: var(--text); }
+.dlg .orca-option .orca-pill:is(:hover, [aria-expanded=true]) { background: color-mix(in srgb, var(--text) 9%, transparent); }
+.orca-why:empty { display: none; }
+.orca-option .orca-why { margin: 6px 0 0 24px; font-size: 12.5px; }
 .orca-done { border-color: var(--done); }
 .orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped, .orca-unsent, .orca-sent { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }

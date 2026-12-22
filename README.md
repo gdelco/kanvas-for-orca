@@ -35,10 +35,11 @@ that agents use to propose, start, note and finish work. This plugin opens that 
 - **Start agent… on a ready card.** Choose the project, the agent (its model and effort too, if you want) and
   the prompt in a dialog, and confirm: Orca makes a workspace there and starts the agent, which works on this card even
   when the board is in another project. See [docs/agents.md](docs/agents.md#start-an-agent-from-a-card).
-- **Who works on this board**, one choice per board in the **Kanvas** panel. **Nobody**, unless you choose otherwise:
+- **Who works on this board**, always in the board's header: click it to choose. **Nobody**, unless you choose otherwise:
   approving a card only approves it. With **A bot**, one of your Orca bots is told what you approve, reply, send back or
   write, and starts its own agents. With **An agent for each card**, your approval in the editor starts an agent on that card, a
-  few at once, and it goes on when you reply to it or send the card back. See
+  few at once, and it goes on when you reply to it or send the card back. When you write on a card and nobody is told, the page
+  says so. See
   [docs/agents.md](docs/agents.md#2-who-works-on-a-board-nobody-by-default).
 - **The card shows its agent and its pull request**: whether the agent you started from it, or the one your bot said it
   started, is working, waiting for you or finished, with a click to its terminal; before that, whether your bot was sent the card
@@ -80,8 +81,8 @@ Orca shows the access the plugin asks for (below) and its fingerprint before you
 4. To let agents work on the board, install the Kanvas CLI and run `kanvas init` in the project. Agents then
    propose tasks; you approve them in the board, they start them, add notes and finish them for your review.
 5. Or start one yourself: on a card that is To do with all its dependencies done, choose **Start agent…** in its panel
-   or its menu. To have one start on each card you approve, or one of your Orca bots told, choose it in the **Kanvas** panel,
-   under **Who works on this board**.
+   or its menu. To have one start on each card you approve, or one of your Orca bots told, choose who works on
+   this board in its header (it says **Nobody**) or in the **Kanvas** panel.
 
 ## What it writes
 
@@ -94,7 +95,7 @@ In folders you chose for a board, in its own folder, and in the plugin storage O
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
 | The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, its model and effort, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose, and the last model and effort for each. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When an agent starts on a card |
-| The plugin's storage in Orca | Per board: who works on it: the bot and its chat, or the project, agent, model, effort and limit of an agent for each card | When you choose it in the **Kanvas** panel |
+| The plugin's storage in Orca | Per board: who works on it: the bot and its chat, or the project, agent, model, effort and limit of an agent for each card | When you choose it, on the board or in the **Kanvas** panel |
 | A temporary folder, `kanvas-models-*` | Nothing: an agent's tool runs in it while it lists its models. Those tools keep their own files as usual | While **Start agent…** asks for the models; then it is removed |
 | `~/.kanvas-for-orca/` | Per board, a registry of your approvals and what came of them (ids, times and a hash of each card's title and description), and the path of the workspace where a bot said that an agent works on a card; and your config of agent approvals | Only where somebody works on the board, or if you turn agent approvals on |
 | `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Once your approvals config exists, or a bot is told something |
@@ -160,7 +161,7 @@ agents' own tools among them may ask their provider over the network. The `orca`
   processes can read it. Without a model, the prompt goes through the plugin API;
 - `git for-each-ref` in the project you chose and, if it has no base branch Orca would find, `orca repo show
   --repo=id:<project> --json`, when an agent starts on a card: they only read which branch the new one can start from;
-- `orca bot list --json` and `orca bot chats --bot=<id> --json`, when you choose **A bot** in the panel, to list your bots and the
+- `orca bot list --json` and `orca bot chats --bot=<id> --json`, when you choose **A bot** for a board, or open that choice where there is one, to list your bots and the
   chats of the one you chose;
 - `orca orchestration send --to=bot:<id> …`, only on a board where you chose a bot, to tell it what you did there
   ([what it says](docs/agents.md#a-bot)); and `orca orchestration send --to=<terminal> …`, only on a board where you chose an
@@ -169,7 +170,7 @@ agents' own tools among them may ask their provider over the network. The `orca`
 - `orca worktree show --worktree=<workspace> --json`, run by the receiver when your bot says where an agent of its own works on a
   card, to check that Orca has that workspace;
 - `orca agent launch`, instead of `agent.launch`, when that agent was started on a chosen model;
-- `orca automations show --id=<your automation> --json`, when the panel opens on a board of your `approvals.json`, for the name of
+- `orca automations show --id=<your automation> --json`, when the panel or a board of your `approvals.json` opens, for the name of
   its bot;
 - `orca automations run --id <your automation> --json`, only when you configure agent approvals, to start the automation
   you named.

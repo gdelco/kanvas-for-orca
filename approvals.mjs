@@ -8,7 +8,7 @@
 // with `node approvals.mjs pending --board <kanvas.json>` and claims each notice once with `claim`, which checks
 // every card again.
 //
-// On a board without an automation, the person can choose who works on it in the Kanvas panel instead (auto.mjs). What
+// On a board without an automation, the person can choose who works on it instead (auto.mjs). What
 // they approve goes in the same registry and passes the same checks:
 // - "An agent for each card" (`by: 'agent'`): no notice is made. This worker starts an agent on each card itself, a few at
 //   once, and the rest wait in the order they were approved.
@@ -411,8 +411,10 @@ export function approvals(orca, show, auto) {
     async look() {
       const st = await fs.stat(configFile()).catch(() => null), key = st && `${st.size}:${st.mtimeMs}:${st.ino}`
       if (key === known) return
+      const again = known !== undefined
       known = key
       const cfg = await config()
+      if (again) auto.changed() // an open board says who hears of it
       for (const b of cfg?.error || cfg?.paused ? [] : cfg?.boards ?? []) engineFor(b).wake()
     },
     /** Every successful save of the editor, with the approvals in it and what a person wrote on a card (wroteOn). */

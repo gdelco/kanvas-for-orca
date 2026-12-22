@@ -178,18 +178,17 @@ function BotOfBoard({ settings: s }: { settings: Settings }) {
   )
 }
 
-/** A board that approvals.json gives to an automation, which only knows approvals: a bot can hear of the rest. */
+/** A board whose approvals go to an automation of Orca (approvals.json), which knows nothing else: a bot can hear the rest. */
 function WithAutomation({ settings: s }: { settings: Settings }) {
-  const bot = read(bots)?.automation
+  const bot = read(bots)?.automation, name = bot?.name ?? 'An Orca automation'
   return (
     <Stack gap="sm">
-      <Text muted size="xs">{`Approving here starts the Orca automation${bot ? ` of ${bot.name}` : ''} that approvals.json names for this board. To choose somebody here instead, take the board out of that file.`}</Text>
-      {s.who === 'bot' || read(picking) ? null : (
-        <Stack gap="xs">
-          <Text muted size="xs">{`That automation does not hear of your replies, cards you send back or notes. ${bot ? bot.name : 'One of your bots'} can get them as messages, in one chat of this board. The automation, its prompt and approvals.json stay as they are.`}</Text>
-          <Row><Button size="sm" variant="outline" onPress={() => (bot ? change({ who: 'bot', bot }) : pickWho('bot'))}>{bot ? `Tell ${bot.name} those too` : 'Tell a bot those too'}</Button></Row>
-        </Stack>
-      )}
+      <Text muted size="xs">{`${name} already hears what you approve on this board${bot ? ', through an Orca automation' : ''}. It does not hear the rest: your notes, your replies and the cards you send back.`}</Text>
+      <RadioGroup label="Who hears the rest" value={s.who === 'bot' || read(picking) ? 'bot' : 'nobody'} onChange={(v) => (v === 'bot' && bot && !s.bot ? change({ who: 'bot', bot }) : pickWho(v as Settings['who']))} options={[
+        { value: 'nobody', label: 'Nobody', description: 'They stay on the card.' },
+        { value: 'bot', label: bot && !s.bot ? bot.name : 'A bot', description: 'Gets them as messages, in one chat of this board.' },
+      ]} />
+      <Text muted size="xs">The automation stays as it is. To choose somebody for everything, take this board out of the file under Agent approvals, below.</Text>
     </Stack>
   )
 }
@@ -215,10 +214,7 @@ function WhoWorks() {
         <Stack gap="sm">
           {s.who === 'bot' ? <BotOfBoard settings={s} /> : <AgentPerCard settings={s} />}
           {c.hold ? <Text tone="warning" size="xs">{`${s.who === 'bot' ? 'Nothing is sent' : 'Nothing starts'} now: ${c.hold}.`}</Text> : null}
-          <Row gap="xs">
-            <Button size="sm" variant="outline" onPress={() => change({ paused: !s.paused })}>{s.paused ? 'Resume' : 'Pause'}</Button>
-            {c.automation ? <Button size="sm" variant="ghost" onPress={() => change({ who: 'nobody' })}>Stop telling</Button> : null}
-          </Row>
+          <Row><Button size="sm" variant="outline" onPress={() => change({ paused: !s.paused })}>{s.paused ? 'Resume' : 'Pause'}</Button></Row>
           <Text muted size="xs">{s.who === 'bot'
             ? `Only what you do in the editor counts, from now on. If you pause, it waits here. If you choose somebody else, what ${s.bot?.name} already has goes on, and what waits is not sent; with another bot, what waits goes to that one.`
             : 'Only what you do in the editor counts, from now on. If you pause, agents already working go on and the rest waits here. If you choose somebody else, agents already working go on too, and the cards that wait stay in To do with nobody.'}</Text>

@@ -28,7 +28,8 @@ A typical round, with the board open in Orca next to the agent's terminal:
 5. When it needs you, it runs `kanvas ask ID "question"`: the card shows **Waiting for you**, with a notification in
    the bell. Your reply goes in a note.
 6. It finishes with `kanvas finish ID -m "what changed, how it was checked, what to look at"`; the card goes to
-   **Review**. You accept it (Done) or send it back with a note.
+   **Review**, with that summary at the top of its panel. You accept it (Done) or send it back with a note. Any note you write
+   stays in the list, where you wrote it; when yours is the last word, the card says so (**You · 4m**).
 
 Everything goes through `kanvas.json`, so it works with any agent that runs the CLI, in or outside Orca.
 
@@ -193,19 +194,24 @@ Nothing is written in your worktrees: no copy of the board, no link.
 
 ## 2. Who works on a board (nobody by default)
 
-In the **Kanvas** panel, each board has one setting, **Who works on this board**:
+The board's header says who hears of what you do there: **Nobody**, the name of a bot, or **Agent per card**. Click it to
+choose. The **Kanvas** panel at the side has the same setting for every board, **Who works on this board**:
 
 - **Nobody**: approving a card only approves it. **Start agent…** is always there.
 - **A bot**: one of your Orca bots is told what you do in the editor: what you approve, your replies, the cards you send back
   and your notes. It decides who does the work and starts its own agents. The plugin starts none.
 - **An agent for each card**: when you approve a card in the editor, an agent starts on it, as if you had pressed **Start
   agent…** with the choices of the panel and the prompt that dialog proposes. Everything said above about that agent holds.
-  When you reply to it, or send its card back from Review, it goes on.
+  When you reply to it, or send its card back from Review, it goes on. Choose it and its settings in the panel.
+
+When you save a note or a reply, or send a card back, the page says who is told. If nobody is, it says that too, with **Choose
+who…** next to it. Once you have chosen **Nobody** yourself, it no longer does.
 
 On a board that your `approvals.json` gives to [an automation](#3-agent-approvals-optional-off-by-default), approvals go only to
-that automation, exactly as before. The panel says so, with the name of its bot, and the cards show **Sent to** and **Received by** it. That automation knows nothing but approvals: a
-button there lets a bot, the same one or another, get your replies, cards sent back and notes as messages. Nothing changes in
-the automation, its prompt or `approvals.json`.
+that automation, exactly as before, and the cards show **Sent to** and **Received by** its bot. That automation knows nothing but
+approvals, so the header says, for example, **Otis · approvals only**. A click lets you choose **who hears the rest**, your
+replies, the cards you send back and your notes: nobody, or a bot, the same one or another, which gets them as messages. Nothing
+changes in the automation, its prompt or `approvals.json`.
 
 If you change this setting while something waits, what waits ends there: the cards stay in **To do**, and whoever comes next is
 told nothing of them. From one bot to another, what waits goes to the new one. What a bot already has, and agents already
@@ -279,8 +285,9 @@ What starts one, and what does not:
 that wait stay in **To do**, and nothing starts on them. In both cases, agents already working go on: close their terminals
 if you want them to stop.
 
-This is kept in the plugin's storage on this computer. Nothing in a repository, a board or a card can turn it on, raise the
-limit, or choose the agent or its model; only the panel can.
+Who works on a board, and how, is kept in the plugin's storage on this computer. Only you change it, with **Save** or **Pause**
+on the board, which reach that board and no other, or in the panel. Nothing written in a repository, a board or a card can turn
+it on, raise the limit, or choose the bot, the agent or its model.
 
 ## 3. Agent approvals (optional, off by default)
 

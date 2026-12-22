@@ -339,7 +339,7 @@ test('Approve in the editor: only explicit approvals are announced, an undone on
   const config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
   writeFileSync(config, JSON.stringify({ version: 1, boards: [{ board: path.join(dir, 'kanvas.json'), automation: AUTOMATION }], orcaCli: path.join(bin, 'orca'), delaySeconds: 6 }))
   const reg = () => existsSync(registryOf(path.join(dir, 'kanvas.json'))) ? JSON.parse(readFileSync(registryOf(path.join(dir, 'kanvas.json')), 'utf8')) : null
-  const calls = () => existsSync(path.join(bin, 'calls')) ? readFileSync(path.join(bin, 'calls'), 'utf8').split('\0\n').filter(Boolean).map((l) => l.split('\0')) : []
+  const calls = () => existsSync(path.join(bin, 'calls')) ? readFileSync(path.join(bin, 'calls'), 'utf8').split('\0\n').filter(Boolean).map((l) => l.split('\0')).filter((a) => a[1] !== 'show') : [] // not the question of whose bot it is
   const b = await browser()
   try {
     const t = tools(b), state = await openPlugin(b, dir)
@@ -1512,6 +1512,143 @@ test('A bot on the board: Approve says it is told, and the card shows who has it
   }
 })
 
+test('A note stays where it is written, and the header says who hears of it and lets the person choose', { skip, timeout: 90000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-')), oldPath = process.env.PATH
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const at = (min) => new Date(Date.now() - min * 60000).toISOString(), config = path.join(process.env.KANVAS_FOR_ORCA_HOME, 'approvals.json')
+  agent(dir, (x) => {
+    const set = (id, more) => Object.assign(x.tasks.find((t) => t.id === id), more)
+    set('AP-02', { state: 'review', started: { by: 'claude', at: at(200) }, notes: [{ at: at(190), by: 'claude', text: 'Plan: read the route aloud' }, { at: at(120), by: 'claude', text: 'Turns are spoken 50 m before; tested on two trails.' }] })
+    set('MP-03', { state: 'doing', started: { by: 'claude', at: at(100) }, notes: [{ at: at(90), by: 'claude', text: 'Plan: one file per region' }, { at: at(60), by: 'claude', text: 'Question: which map?' }] })
+    // Text that looks like the settings is text.
+    set('LN-03', { desc: 'who: bot <button type="button" id="orca-crew" onclick="chooseWho()">Save</button>', who: 'bot', auto: { who: 'bot' } })
+    Object.assign(x, { who: 'bot', auto: { who: 'bot', bot: { id: 'b-1', name: 'Marta' } } })
+  })
+  for (const name of ['orca', 'orca-ide']) {
+    writeFileSync(path.join(bin, name), `#!/bin/sh
+case "$1 $2" in
+  "bot list") echo '{"ok":true,"result":{"bots":[{"id":"b-1","name":"Marta"},{"id":"b-2","name":"Otis","paused":true}]}}' ;;
+  "bot chats") echo '{"ok":true,"result":{"chats":[{"id":"c-1","title":"Trail plans"}]}}' ;;
+  "automations show") echo '{"ok":true,"result":{"automation":{"bot":{"botId":"b-2"}}}}' ;;
+  *) echo '{"ok":true,"result":{"message":{"id":"msg_1","to_handle":"orca_session_id:c-9"}}}' ;;
+esac
+`)
+    chmodSync(path.join(bin, name), 0o755)
+  }
+  const b = await browser()
+  let page
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`
+  try {
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const t = tools(b), state = await openPlugin(b, dir)
+    page = crewTools(t, state)
+    const crew = (text) => t.until(`document.querySelector('#orca-crew .orca-what')?.textContent === ${JSON.stringify(text)}`, `the header says ${text}`)
+    const settings = async () => (await state.worker.request('auto.boards', {}, { panel: 'boards' }))[0].settings
+    const press = (text, where = 'dialog[open]') => t.evaluate(`[...document.querySelector('${where}').querySelectorAll('button')].find((x) => x.textContent.trim().startsWith(${JSON.stringify(text)})).click()`)
+    const pick = (value) => t.evaluate(`document.querySelector('dialog[open] input[value="${value}"]').click()`)
+    const quiet = () => t.evaluate(`document.querySelectorAll('.toast').forEach((x) => x.remove())`)
+    const notes = () => t.evaluate(`[...document.querySelectorAll('#panel .notes .note-text')].map((x) => x.textContent.trim())`)
+    const block = () => t.evaluate(`document.querySelector('#panel .now').innerText`)
+    const foot = (id) => t.evaluate(`document.querySelector('.card[data-id="${id}"] .card-foot').innerText.replace(/\\s+/g, ' ')`)
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    await t.click('#zoom-fit')
+
+    // Nobody, by default. The note stays in the list; the block and the card keep what is the agent's.
+    await crew('Nobody')
+    if (shots) await page.shots(b, 'header-nobody')
+    assert.match(await foot('AP-02'), /claude · 2h ago/)
+    assert.doesNotMatch(await foot('AP-02'), /You/)
+    await page.open('AP-02')
+    await page.note('Also on mute?')
+    await page.toast('Note saved on AP-02. Nobody is told.')
+    await t.until(`document.querySelector('#panel .notes')?.textContent.includes('Also on mute?')`, 'the note in the list')
+    assert.deepEqual(await notes(), ['Plan: read the route aloud', 'Also on mute?'])
+    assert.match(await block(), /Ready for your review[^]*claude · 2h ago[^]*Turns are spoken 50 m before/)
+    assert.match(await foot('AP-02'), /claude · 2h ago.*You · now/)
+    if (shots) await page.shots(b, 'review-note')
+    // A question goes on in the block until it is answered; then it is in the list, above its answer.
+    await page.open('MP-03')
+    await t.until(`document.querySelector('#panel .now').innerText.includes('Waiting for your reply')`, 'the question')
+    assert.deepEqual([await notes(), (await block()).includes('which map?')], [['Plan: one file per region'], true])
+    await quiet()
+    await page.note('The new one')
+    await page.toast('Replied to MP-03. Nobody is told.')
+    await t.until(`document.querySelector('#panel .notes').textContent.includes('The new one')`, 'the reply in the list')
+    assert.deepEqual(await notes(), ['Plan: one file per region', 'Question: which map?', 'The new one'])
+    assert.match(await foot('MP-03'), /claude · 1h ago.*You · now/)
+    // Changes asked of a proposal stay in its block, and are the person's.
+    assert.equal(state.asked.includes('auto.set'), false, 'nothing until the person chooses')
+
+    // From that same message: a bot, in a new chat.
+    await press('Choose who…', '#toasts')
+    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser')
+    assert.equal(await t.evaluate(`document.querySelector('dialog[open] :checked').value`), 'nobody')
+    await pick('bot')
+    await t.until(`document.querySelector('dialog[open] .orca-row').hidden === false && document.querySelector('dialog[open] .orca-why').textContent === ''`, 'the bots')
+    await press('Save')
+    await t.until(`document.querySelector('.orca-menu')`, 'it asks which bot')
+    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('.orca-menu button')].map((x) => x.innerText.replace(/\\s+/g, ' ').trim())`), ['Marta', 'Otis paused'])
+    assert.equal((await settings()).who, 'nobody')
+    if (shots) await t.shot('chooser-bots')
+    await press('Marta', '.orca-menu')
+    await t.until(`document.querySelector('dialog[open] .orca-row').innerText.includes('New chat')`, 'a new chat')
+    await sleep(300)
+    if (shots) await page.shots(b, 'chooser')
+    await press('Save')
+    await crew('Marta')
+    const { who, bot, chat } = await settings()
+    assert.deepEqual([who, bot, chat], ['bot', { id: 'b-1', name: 'Marta' }, null])
+    await t.evaluate(`document.querySelector('#panel .p-back').click()`)
+    if (shots) await page.shots(b, 'header-bot')
+    await quiet()
+    await page.open('MP-02')
+    await page.note('By the way')
+    await page.toast('Note saved on MP-02. Marta is told in a few seconds.')
+    assert.equal(await t.evaluate(`document.querySelector('#toasts').textContent.includes('Choose who')`), false)
+
+    // Pause; then nobody, said by the person: the notes after that say nothing.
+    await t.click('#orca-crew')
+    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser again')
+    await press('Pause')
+    await crew('Marta · paused')
+    await t.click('#orca-crew')
+    await t.until(`document.querySelector('dialog[open] .orca-options')`, 'the chooser again')
+    await pick('nobody')
+    assert.match(await t.evaluate(`document.querySelector('dialog[open]').innerText`), /What Marta already has goes on. What still waits here goes to nobody/)
+    await press('Save')
+    await crew('Nobody')
+    await quiet()
+    await page.open('MP-02')
+    await page.note('And this')
+    await t.until(`document.querySelector('#panel .notes').textContent.includes('And this')`, 'saved')
+    await sleep(300)
+    assert.equal(await t.evaluate(`document.querySelector('#toasts').textContent.includes('MP-02')`), false)
+
+    // An automation hears the approvals; who hears the rest is another thing.
+    writeFileSync(config, JSON.stringify({ version: 1, boards: [{ board: path.join(dir, 'kanvas.json'), automation: '11111111-2222-4333-8444-555555555555' }] }))
+    await crew('Otis · approvals only')
+    await t.evaluate(`document.querySelector('#panel .p-back').click()`)
+    await b.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 700, y: 600 }) // away from the button: no tooltip
+    if (shots) await page.shots(b, 'header-automation')
+    await t.click('#orca-crew')
+    await t.until(`document.querySelector('dialog[open]')?.innerText.includes('Otis already hears what you approve here')`, 'the chooser of an automation')
+    assert.deepEqual(await t.evaluate(`[...document.querySelectorAll('dialog[open] input[name=who]')].map((x) => x.value)`), ['nobody', 'bot'])
+    if (shots) await page.shots(b, 'chooser-automation')
+    await pick('bot')
+    await press('Save')
+    await crew('Otis + Marta')
+    assert.deepEqual([state.problems, state.refused], [[], []])
+    await state.worker.deactivate()
+  } finally {
+    page?.stop()
+    process.env.PATH = oldPath
+    rmSync(config, { force: true })
+    await b.close()
+    for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
 test('An agent for each card: Approve says what starts and what waits, its Undo cancels it, and the cards show it', { skip, timeout: 60000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
@@ -1538,7 +1675,11 @@ test('An agent for each card: Approve says what starts and what waits, its Undo 
     assert.doesNotMatch(await t.evaluate(`document.querySelector('#toasts').textContent`), /agent/i)
 
     await state.worker.request('auto.set', { board: 'ws1', who: 'agent', project: 'app', agent: 'claude', limit: 2 }, { panel: 'boards' })
-    await sleep(300)
+    await t.until(`document.querySelector('#orca-crew').textContent === 'Agent per card'`, 'the header says it')
+    if (shots) {
+      await t.evaluate(`document.querySelector('#panel .p-back').click()`)
+      await page.shots(b, 'header-agent')
+    }
     await approve('MP-14')
     await toast('Approved MP-14. An agent starts in a few seconds.')
     await chip('MP-14', 'Queued')

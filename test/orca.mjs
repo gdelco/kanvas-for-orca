@@ -173,6 +173,8 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     return orca.worker
   }
   const ask = (name, input = {}) => orca.worker.request(name, { workspace: 'folder:board', launcher: L, ...input })
+  /** What the page knows of each card, without who works on the board. */
+  const cards = async (input) => { const { auto, ...rest } = await ask('agent.state', input); return rest }
   const start = (input = {}) => ask('agent.start', { task: 'AP-04', project: 'p-app', agent: 'claude', prompt: 'Do it', ...input })
   /** What the editor saves: a change of the board, and in `more` what the person did in it. */
   const save = async (change, more = {}) => {
@@ -197,7 +199,7 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     delete process.env.KANVAS_FOR_ORCA_HOME
     for (const d of dirs) rmSync(d, { recursive: true, force: true })
   }
-  return { home, dir, app, bin, file, read, edit, orca, mount, ask, start, save, approve, note, sendBack, asks, who, creates, cleanup }
+  return { home, dir, app, bin, file, read, edit, orca, mount, ask, cards, start, save, approve, note, sendBack, asks, who, creates, cleanup }
 }
 /** A test on its own setup, with a worker running. */
 export const on = (name, fn, options = {}) => test(name, { timeout: 60000, ...options }, async () => {

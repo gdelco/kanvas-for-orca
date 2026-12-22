@@ -19,7 +19,7 @@ const claim = (t, id, ...rest) => run(t, ...(rest.length ? rest : ['claim', id, 
 on('a bot: one message with what was approved, in one chat of this board, and nothing else of the board', async (t) => {
   t.edit((b, task) => { b.title = 'Secret title'; task('MP-11').title = 'Secret card'; task('MP-11').desc = 'Secret words' })
   await t.who(BOT)
-  assert.deepEqual((await t.ask('agent.state')).auto, { bot: 'Marta', automation: false, hold: null })
+  assert.deepEqual((await t.ask('agent.state')).auto, { who: 'bot', chosen: true, paused: false, automation: null, bot: 'Marta', hold: null })
   assert.equal(existsSync(receiverFile()), false, 'nothing is written before there is something to say')
   await t.approve('MP-11')
   await t.approve('MP-12')
@@ -301,26 +301,38 @@ on('a board in approvals.json: its approvals stay with the automation, and a bot
   assert.deepEqual(await claim(t, null, 'pending', '--board', t.file), { code: 0, 0: notice })
   assert.deepEqual(Object.keys(await claim(t, notice)), ['code', 'ok', 'notice', 'board', 'approvedAt', 'ready', 'skipped', 'scope'])
   assert.equal(readFileSync(config, 'utf8'), old)
-  assert.deepEqual((await t.ask('agent.state')).auto, { bot: 'Marta', automation: true, hold: null })
+  assert.deepEqual((await t.ask('agent.state')).auto, { who: 'bot', chosen: true, paused: false, automation: 'the automation', bot: 'Marta', hold: null })
 }, { cards: 2 })
 
-on('the panel on a board with an automation: whose it is, and one button to tell that bot the rest', async (t) => {
+on('a board that an automation gets while it is open: the page hears it, its bot has a name, and nobody hears the rest', async (t) => {
+  await t.who({ who: 'agent', project: 'p-app', agent: 'claude' })
+  const posts = () => t.orca.worker.posts.filter((p) => p.event === 'agents').length, n = posts()
+  t.orca.botOfAutomation = 'b-2'
+  writeFileSync(path.join(t.home, 'approvals.json'), JSON.stringify({ version: 1, boards: [{ board: t.file, automation: AUTOMATION }] }))
+  await until(() => posts() > n, 'the config is looked at every few seconds')
+  let auto
+  for (let i = 0; i < 100 && auto?.automation !== 'Otis'; i++) { await sleep(50); ({ auto } = await t.ask('agent.state')) }
+  assert.deepEqual(auto, { who: 'nobody', chosen: false, paused: false, automation: 'Otis', bot: null, hold: null }, 'the person did not choose that')
+})
+
+on('the panel on a board with an automation: whose it is, and who hears the rest', async (t) => {
   writeFileSync(path.join(t.home, 'approvals.json'), JSON.stringify({ version: 1, boards: [{ board: t.file, automation: AUTOMATION }] }))
   t.orca.botOfAutomation = 'b-2'
   const p = await panelOf(t), settings = () => t.orca.worker.request('auto.boards', {}, { panel: 'boards' }).then(([b]) => b.settings)
-  await p.see(() => p.text().includes('automation of Otis'))
-  assert.match(p.text(), /The automation, its prompt and approvals\.json stay as they are/)
-  assert.equal(p.find({ type: 'RadioGroup' }), null)
-  await p.press({ text: 'Tell Otis those too' })
+  await p.see(() => p.text().includes('Otis already hears what you approve on this board'))
+  assert.doesNotMatch(p.text(), /approvals\.json (gives|names)/)
+  const radio = { type: 'RadioGroup' }
+  assert.deepEqual([p.find(radio).props.value, p.find(radio).props.options.map((o) => o.label)], ['nobody', ['Nobody', 'Otis']])
+  await p.select(radio, 'bot')
   await p.see(() => p.find({ type: 'Select', label: 'Bot' }))
   assert.deepEqual([(await settings()).who, (await settings()).bot.name], ['bot', 'Otis'])
-  await p.press({ text: 'Stop telling' })
+  await p.select(radio, 'nobody')
   assert.equal((await settings()).who, 'nobody')
   // An automation with no bot: the person chooses one.
   t.orca.botOfAutomation = null
   await p.press({ label: 'Refresh' })
-  await p.see(() => p.text().includes('Tell a bot those too'))
-  await p.press({ text: 'Tell a bot those too' })
+  await p.see(() => p.text().includes('An Orca automation already hears'))
+  await p.select(radio, 'bot')
   await p.see(() => p.find({ type: 'Select', label: 'Bot' }))
   await p.select({ type: 'Select', label: 'Bot' }, 'b-1')
   assert.equal((await settings()).bot.name, 'Marta')

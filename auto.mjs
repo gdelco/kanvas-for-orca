@@ -1,5 +1,5 @@
-// Who works on each board, as the person chose in the Kanvas panel: nobody (the default: approving only approves), one of
-// their Orca bots, which gets a message with what they approve and starts its own agents, or an agent for each card, which
+// Who works on each board, as the person chose in the Kanvas panel or on the board itself: nobody (the default: approving
+// only approves), one of their Orca bots, which gets a message with what they approve and starts its own agents, or an agent for each card, which
 // starts when they approve it. The settings live in the plugin's own storage on this computer, one key per board: nothing
 // in a repository, a board or a card can turn them on, raise the limit, or choose the bot, the agent or its model. The
 // approvals that wait are in the registry of approvals.mjs, the launches in agents.mjs and the messages in bots.mjs.
@@ -22,7 +22,10 @@ const fail = (message) => Object.assign(new Error(message), { code: 'invalid_par
 export function auto(orca, { started, approved }) {
   const changed = () => orca.panels.post('agents', {})
   const settings = async (board) => ({ ...OFF, ...(await orca.storage.get(keyOf(board)))?.settings })
-  const save = (board, next) => orca.storage.set(keyOf(board), { board, settings: next })
+  /** `yielded`: it is nobody because of an automation, not because the person said so. */
+  const save = (board, next, yielded = false) => orca.storage.set(keyOf(board), { board, settings: next, ...(yielded ? { yielded } : {}) })
+  /** The person has said who works on this board, even if nobody. */
+  const chosen = async (board) => { const kept = await orca.storage.get(keyOf(board)); return !!kept && !kept.yielded }
   /** @type {Promise<unknown>} */
   let chain = Promise.resolve()
   const names = new Map()
@@ -49,7 +52,7 @@ export function auto(orca, { started, approved }) {
       const none = 'the automation'
       if (automation && !names.has(automation)) {
         names.set(automation, none)
-        botOf(automation).then((b) => { if (b) { names.set(automation, b.name); changed() } }, () => { names.delete(automation) })
+        botOf(automation).then((b) => { if (b) { names.set(automation, b.name); changed() } }, () => { setTimeout(() => names.delete(automation), 60000).unref?.() })
       }
       return names.get(automation) ?? none
     },
@@ -72,13 +75,14 @@ export function auto(orca, { started, approved }) {
 
     /** Changes some settings of a board. With another `who`, no approval from before counts; with another bot, those that
      *  wait go to that one. */
-    set(board, input) {
+    set(board, input, yielded = false) {
       return serial(async () => {
         const was = await settings(board), next = { ...was }
         for (const [key, value] of Object.entries(input ?? {})) {
           if (!Object.hasOwn(OFF, key)) throw fail(`Unknown setting: ${key}`)
           next[key] = value
         }
+        if (next.who !== was.who && !Object.hasOwn(input, 'paused')) next.paused = false // that was for who worked here before
         if (!WHO.includes(next.who)) throw fail('Choose who works on this board')
         if (typeof next.paused !== 'boolean') throw fail('paused is true or false')
         if (!Number.isInteger(next.limit) || next.limit < 1 || next.limit > MAX_LIMIT) throw fail(`From 1 to ${MAX_LIMIT} agents can work at once`)
@@ -90,7 +94,7 @@ export function auto(orca, { started, approved }) {
         // A bot can hear of the rest there: approvals stay with the automation.
         if (next.who === 'agent' && (await approved().now(board)).automation) throw fail('This board has an automation in approvals.json. Take it out of there first')
         if (next.who !== was.who || next.bot?.id !== was.bot?.id) await approved().drop(board, next.who === was.who)
-        await save(board, next)
+        await save(board, next, yielded)
         if (next.who !== 'nobody') approved().wake(board)
         changed()
       })
@@ -98,12 +102,13 @@ export function auto(orca, { started, approved }) {
 
     /** The board has an automation now, which starts agents on its approvals. */
     async yield(board) {
-      if ((await settings(board)).who === 'agent') await self.set(board, { who: 'nobody' })
+      if ((await settings(board)).who === 'agent') await self.set(board, { who: 'nobody' }, true)
     },
 
     /** Each card's agent, and the cards approved that have none yet: `queued`, or `stopped` when none will start, with
-     *  `why`. `how` is what comes next for a card with an agent, after what the person wrote on it. Where somebody works,
-     *  also what the page says when a person does something: `auto`. */
+     *  `why`. `how` is what comes next for a card with an agent, after what the person wrote on it. And `auto`: who hears
+     *  of what a person does here, for the page to say it; `automation` is the name of its bot, `chosen` false until the
+     *  person says who. */
     async cards(file) {
       const board = await fs.realpath(file)
       const [cards, { settings: s, automation, hold, queue, told }, linked] = await Promise.all([started.state(board), approved().now(board), started.linked(board)])
@@ -116,7 +121,8 @@ export function auto(orca, { started, approved }) {
         cards[id] = { state: claimed ? 'received' : 'sent', live: false, terminal: false, agent: who, bot: true, model: null, project: null, name: null, error: null, why: say('this card') }
       }
       for (const c of Object.values(cards)) delete c.at
-      if (s.who === 'nobody') return cards
+      const crew = { who: s.who, chosen: await chosen(board), paused: s.paused, automation: automation && self.botName(automation), bot: s.who === 'bot' ? s.bot.name : null, hold }
+      if (s.who === 'nobody') return { ...cards, auto: crew }
       const bot = s.who === 'bot' ? s.bot.name : null
       let free = bot ? Infinity : s.limit - Object.values(cards).filter(holdsPlace).length
       for (const { id, kind, unmet, error, ended, told } of queue) {
@@ -131,7 +137,7 @@ export function auto(orca, { started, approved }) {
         if (c?.live || (c?.linked && holdsPlace(c))) { c.how = `${bot} is ${error ? 'not ' : ''}told what you wrote: ${why}`; continue }
         cards[id] = { state: ended ? 'stopped' : error ? 'unsent' : 'queued', live: false, terminal: false, agent: bot ?? s.agent, bot: !!bot, model: null, project: null, name: null, error: null, why }
       }
-      return { ...cards, auto: { ...(bot ? { bot, automation: !!automation } : { limit: s.limit, free: Math.max(0, free) }), hold } }
+      return { ...cards, auto: { ...crew, ...(bot ? {} : { limit: s.limit, free: Math.max(0, free) }) } }
     },
   }
   return self
