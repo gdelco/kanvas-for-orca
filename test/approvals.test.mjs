@@ -128,6 +128,13 @@ test('the config is checked strictly: anything wrong keeps approvals off and say
     assert.match(w.host.callsOf('statusBar.update').at(-1).tooltip, /agent approvals are off because the config is not valid/)
     assert.equal(registry(dir), null)
     assert.equal((await w.request('approvals.status', {})).state, 'invalid')
+    // Corrected, broken again and deleted, with nothing else done: the warning goes and comes by itself.
+    const warned = () => /agent approvals are off/.test(w.host.callsOf('statusBar.update').at(-1).tooltip)
+    for (const [change, want] of [[() => t.config({ version: 1, boards: [] }), false], [() => t.config({ version: 2 }), true], [() => rmSync(path.join(t.home, 'approvals.json')), false]]) {
+      change()
+      for (let i = 0; i < 100 && warned() !== want; i++) await sleep(100)
+      assert.equal(warned(), want)
+    }
     // A config inside the project means nothing.
     writeFileSync(path.join(dir, 'approvals.json'), JSON.stringify({ version: 1, boards: [good] }))
     t.config({ version: 1, boards: [] })

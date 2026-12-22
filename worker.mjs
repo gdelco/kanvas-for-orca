@@ -353,7 +353,7 @@ export default function activate(orca) {
   const tick = () => {
     if (counting) return
     counting = true
-    recount().catch(() => {}).finally(() => { counting = false })
+    Promise.all([approved.look(), recount()].map((x) => x.catch(() => {}))).finally(() => { counting = false })
   }
   tick()
   counter = setInterval(tick, COUNT_MS)

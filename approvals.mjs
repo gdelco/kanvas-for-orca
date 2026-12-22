@@ -403,9 +403,18 @@ export function approvals(orca, show, auto) {
     return e
   }
   // At start (Orca opened again, the worker restarted): pick up what was waiting or not delivered.
-  config().then((cfg) => { for (const b of cfg?.error || cfg?.paused ? [] : cfg?.boards ?? []) engineFor(b).wake() }).catch(() => {})
   auto.boards().then((list) => { for (const board of list) engineFor({ board }).wake() }).catch((e) => orca.log(`who works on each board: ${e.message}`))
+  let known
   return {
+    /** Reads the config when its file is new, changed or gone since the last look: its warning comes and goes, and at start or
+     *  with a config that works again, what was waiting goes on. */
+    async look() {
+      const st = await fs.stat(configFile()).catch(() => null), key = st && `${st.size}:${st.mtimeMs}:${st.ino}`
+      if (key === known) return
+      known = key
+      const cfg = await config()
+      for (const b of cfg?.error || cfg?.paused ? [] : cfg?.boards ?? []) engineFor(b).wake()
+    },
     /** Every successful save of the editor, with the approvals in it and what a person wrote on a card (wroteOn). */
     async saved(board, text, ids, wrote, editor) {
       const real = await fs.realpath(board).catch(() => board)

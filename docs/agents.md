@@ -374,8 +374,8 @@ See [examples/approvals.example.json](../examples/approvals.example.json):
 | `delaySeconds` | Optional, 6 to 600 (default 8): how long an approval waits before it counts, so an Undo cancels it. |
 | `paused` | Optional `true` to pause every board without deleting the config. |
 
-Unknown keys make the config invalid, and an invalid config turns approvals off (the panel says why). The config is
-read again at each approval: changes apply at once, no restart needed.
+Unknown keys make the config invalid, and an invalid config turns approvals off (the panel says why, and the **Kanvas** status bar
+item warns until you correct it). Changes apply in a few seconds, no restart needed.
 
 **3. Check it.** The **Kanvas** panel shows **Agent approvals: on** and the number of boards. Approve a card in a test
 board and watch the automation run in Orca.
