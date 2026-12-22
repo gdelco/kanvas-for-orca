@@ -220,14 +220,16 @@ test('boards go by their title, else their folder', () => {
 })
 
 test('one board per project: the main checkout; copies with the same launcher text all stay, told apart by folder', () => {
-  const b = (id, extra) => ({ id, kind: 'worktree', projectId: 'p', path: `/w/${id}`, real: `/w/${id}`, launcher: id, label: id, detail: id, ...extra })
+  const b = (id, extra) => ({ id, kind: 'worktree', projectId: 'p', path: `/w/${id}`, real: `/w/${id}`, launcher: id, label: 'Board', detail: id, born: 0, ...extra })
   const roots = new Map([['p', '/w/main'], ['q', '/q']])
   const pick = (found) => main.pickBoards(found, { roots }).map((x) => x.id)
   assert.deepEqual(pick([b('dev'), b('main')]), ['main'])
   assert.deepEqual(pick([b('a'), b('b')]), ['a', 'b'])
-  assert.deepEqual(pick([b('f1', { kind: 'folder', launcher: 'copy' }), b('f2', { kind: 'folder', launcher: 'copy' }), b('f3', { kind: 'folder' })]), ['f1', 'f2', 'f3'])
+  assert.deepEqual(pick([b('f1', { kind: 'folder', launcher: 'copy' }), b('f2', { kind: 'folder', launcher: 'copy' }), b('f3', { kind: 'folder' })]), ['f1', 'f3', 'f2'])
   // A project whose board lives only in its worktrees (none in the main checkout), two of them with the same launcher.
-  assert.deepEqual(pick([b('wt2', { launcher: 'same' }), b('wt1', { launcher: 'same' })]), ['wt1', 'wt2'])
+  // The oldest launcher is the original: first, and the others marked as copies.
+  const same = [b('wt1', { launcher: 'same', born: 20 }), b('wt3', { launcher: 'same', born: 30 }), b('wt2', { launcher: 'same', born: 10 })]
+  assert.deepEqual(main.pickBoards(same, { roots }).map((x) => [x.id, x.detail, !!x.copy]), [['wt2', 'wt2', false], ['wt1', 'copy · wt1', true], ['wt3', 'copy · wt3', true]])
   assert.deepEqual(pick([b('wt2', { launcher: 'same' }), b('main', { launcher: 'same' }), b('wt1', { launcher: 'same' })]), ['main'])
 })
 
@@ -239,7 +241,10 @@ test('the selector lists the valid local boards by name, homonyms told apart, an
   writeFileSync(path.join(broken, 'kanvas.json'), '{ not json')
   const half = workspace()
   rmSync(path.join(half, 'kanvas.kanvas'))
-  const copyA = boardDir('copied launcher', { title: 'Copy' }), copyB = boardDir('copied launcher', { title: 'Copy' })
+  // Two copies of one board, the second made later (clocks of file systems can be coarse): that one is the copy.
+  const copyA = boardDir('copied launcher', { title: 'Copy' })
+  await new Promise((r) => setTimeout(r, 20))
+  const copyB = boardDir('copied launcher', { title: 'Copy' })
   const escape = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-'))
   writeFileSync(path.join(escape, 'kanvas.json'), '{"tasks":[]}')
   symlinkSync(path.join(web, 'kanvas.kanvas'), path.join(escape, 'kanvas.kanvas')) // a launcher linking out of its workspace
@@ -254,6 +259,7 @@ test('the selector lists the valid local boards by name, homonyms told apart, an
   assert.deepEqual(boards.map((b) => [b.name, b.title]), [['copyA', 'Copy'], ['copyB', 'Copy'], ['one', 'Field notes'], ['two', 'Field notes'], ['web', 'Website relaunch']])
   assert.equal(new Set(boards.map((b) => b.detail)).size, boards.length, 'every board told apart by its workspace and folder')
   assert.match(boards[4].detail, /^website · /)
+  assert.match(boards[1].detail, /^copy · copyB · /)
   // A tab of a board not offered (a hidden project's) still finds itself in the list, so it is not taken for closed.
   const mine = await w.request('boards.list', { workspace: 'hid', launcher: 'hidden launcher' })
   assert.deepEqual(mine.boards.map((b) => b.name), ['hid', 'copyA', 'copyB', 'one', 'two', 'web'])
@@ -672,27 +678,38 @@ test('the status bar counts what the page bell counts: the same definition on th
 
 // A project whose board lives only in its worktrees, committed: a worktree made from that branch carries the same
 // kanvas.kanvas. Every copy is offered, each tab opens the one chosen, and the count takes one copy.
-test('copies of a board in worktrees (no board in the main checkout): all offered, the chosen one opened and written, counted once', async () => {
-  const root = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-')), wt1 = workspace(), wt2 = workspace(), chat = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-'))
+test('copies of a board in worktrees (no board in the main checkout): all offered, the oldest first and counted, the chosen one opened and written', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-')), chat = mkdtempSync(path.join(tmpdir(), 'kanvas-orca-'))
   const X = 'kanvas for orca: copied with the branch abc123\n'
-  for (const d of [wt1, wt2]) writeFileSync(path.join(d, 'kanvas.kanvas'), X)
-  // The second worktree's copy moved on: one more task to review, changed later.
-  const two = JSON.parse(readFileSync(path.join(wt2, 'kanvas.json'), 'utf8'))
-  two.tasks.push({ id: 'BT-09', title: 'Reviewed in the other branch', state: 'review' })
-  writeFileSync(path.join(wt2, 'kanvas.json'), JSON.stringify(two, null, 2) + '\n')
-  utimesSync(path.join(wt1, 'kanvas.json'), new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+  // feature-a holds the board people use; feature-b is a worktree made later from the branch: a copy with no cards,
+  // checked out just now. Its launcher is the newer one (made later, and changed later where the system gives no
+  // creation time).
+  const wt1 = workspace()
+  writeFileSync(path.join(wt1, 'kanvas.kanvas'), X)
+  utimesSync(path.join(wt1, 'kanvas.kanvas'), new Date(Date.now() - 60000), new Date(Date.now() - 60000))
+  await new Promise((r) => setTimeout(r, 20))
+  const wt2 = workspace()
+  writeFileSync(path.join(wt2, 'kanvas.kanvas'), X)
+  writeFileSync(path.join(wt2, 'kanvas.json'), JSON.stringify({ ...JSON.parse(readFileSync(SAMPLE, 'utf8')), tasks: [] }, null, 2) + '\n')
   let focus = null
-  const list = [ws('root', root, 'local', { kind: 'worktree', projectId: 'p', name: 'main' }), ws('wt1', wt1, 'local', { kind: 'worktree', projectId: 'p', name: 'feature-a' }),
-    ws('wt2', wt2, 'local', { kind: 'worktree', projectId: 'p', name: 'feature-b' }), ws('chat', chat)]
+  const list = [ws('root', root, 'local', { kind: 'worktree', projectId: 'p', name: 'main' }), ws('wt2', wt2, 'local', { kind: 'worktree', projectId: 'p', name: 'feature-b' }),
+    ws('wt1', wt1, 'local', { kind: 'worktree', projectId: 'p', name: 'feature-a' }), ws('chat', chat)]
   const w = await opener(list, () => (focus ? ctx(focus) : null), { 'project.list': { projects: [{ id: 'p', name: 'trailhead', kind: 'git', hostId: 'local', path: root }], truncated: false } })
-  // Both copies are offered, told apart by workspace and folder; before, neither was.
+  // Both copies are offered (before, neither was): the original first, the other marked as a copy.
   const { boards } = await w.request('boards.list', {})
   assert.deepEqual(boards.map((b) => b.name), ['wt1', 'wt2'])
-  assert.notEqual(boards[0].detail, boards[1].detail)
   assert.match(boards[0].detail, /^feature-a · /)
+  assert.match(boards[1].detail, /^copy · feature-b · /)
+  // Open Kanvas from a chat, nothing chosen yet: the original.
+  await w.command('open')
+  assert.deepEqual(shown(w), opens('wt1'))
+  assert.equal((await w.request('board.locate', { launcher: X })).workspace, 'wt1')
+  // The count takes each board once, from the original: its 2, not the copy's 0.
+  await until(() => item(w)?.text === 'Kanvas · 2', 'Kanvas · 2')
+  assert.match(item(w).tooltip, /^Kanvas: 2 waiting for you \([^;]*: 1 waiting for your reply, 1 to review\)$/)
   // Chosen in the selector from a chat (no workspace focused): the new tab finds exactly that copy.
   await w.request('board.open', { target: 'wt2' })
-  assert.deepEqual(shown(w), opens('wt2'))
+  assert.deepEqual(shown(w), opens('wt1', 'wt2'))
   assert.equal((await w.request('board.locate', { launcher: X })).workspace, 'wt2')
   const r = await w.request('board.read', { workspace: 'wt2', launcher: X })
   const edited = JSON.parse(r.text)
@@ -701,15 +718,15 @@ test('copies of a board in worktrees (no board in the main checkout): all offere
   assert.equal((await w.request('board.write', { workspace: 'wt2', launcher: X, ifMatch: r.etag, text: JSON.stringify(edited, null, 2) + '\n' })).status, 200)
   assert.equal(JSON.parse(readFileSync(path.join(wt2, 'kanvas.json'), 'utf8')).title, 'Edited in the tab of feature-b')
   assert.equal(readFileSync(path.join(wt1, 'kanvas.json'), 'utf8'), before1, 'the other copy is never written')
+  // Open Kanvas from a chat, the copy chosen last: the original. The copy's own tab stays as it is.
+  await w.command('open')
+  assert.deepEqual(shown(w).editor.at(-1), { workspaceId: 'wt1', path: 'kanvas.kanvas' })
   await w.request('board.open', { target: 'wt1' })
   assert.equal((await w.request('board.locate', { launcher: X })).workspace, 'wt1')
   // A tab that asks with no choice pending: its focused workspace, else a refusal that says what to do, never a guess.
-  await assert.rejects(w.request('board.locate', { launcher: X }), /2 workspaces have this same kanvas\.kanvas \(copies of one board: feature-a, feature-b\)\. Choose the one you want in the board menu or the Kanvas panel/)
+  await assert.rejects(w.request('board.locate', { launcher: X }), /2 workspaces have this same kanvas\.kanvas \(copies of one board: feature-b, feature-a\)\. Choose the one you want in the board menu or the Kanvas panel/)
   focus = 'wt2'
   assert.equal((await w.request('board.locate', { launcher: X })).workspace, 'wt2')
-  // The count takes each board once, from the copy changed last: feature-b's 3, not 2 + 3.
-  await until(() => item(w)?.text === 'Kanvas · 3', 'Kanvas · 3')
-  assert.match(item(w).tooltip, /^Kanvas: 3 waiting for you \([^;]*: 1 waiting for your reply, 2 to review\)$/)
   // With the board in the main checkout too, it wins, as before.
   writeFileSync(path.join(root, 'kanvas.json'), readFileSync(SAMPLE))
   writeFileSync(path.join(root, 'kanvas.kanvas'), X)

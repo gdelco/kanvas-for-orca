@@ -32,10 +32,11 @@ that agents use to propose, start, note and finish work. This plugin opens that 
 - **Kanvas** in the status bar, with how many things wait for you across your boards (`Kanvas · 2`: agents waiting
   for your reply and tasks to review, as the board's bell counts them; each board in its tooltip), and **Open Kanvas**
   in the command palette.
-- **Agents in worktrees write to the project's board.** When Orca starts an agent in a worktree of a project whose main
-  checkout has a board, the agent gets `KANVAS_BOARD`, so the Kanvas CLI updates that board: not the worktree's own
-  copy of a committed `kanvas.json`, and no `No kanvas.json found here or in any parent directory` error when it is not
-  committed. See [docs/agents.md](docs/agents.md#agents-in-worktrees).
+- **Agents in worktrees write to the project's board.** When Orca starts an agent in a terminal, in a worktree of a
+  project whose main checkout has a board, the agent gets `KANVAS_BOARD`, so the Kanvas CLI updates that board: not
+  the worktree's own copy of a committed `kanvas.json`, and no `No kanvas.json found here or in any parent directory`
+  error when it is not committed. Agents in Orca's chat view are given the board's path instead. See
+  [docs/agents.md](docs/agents.md#agents-in-worktrees).
 - **Optional agent approvals**, off until you configure them: when you approve a proposed card, an Orca automation of
   yours can pick it up. See [docs/agents.md](docs/agents.md).
 
@@ -95,8 +96,9 @@ Orca describes these capabilities by everything they allow (for example, renamin
 the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open` and
 `statusBar.update`.
 
-It also handles one hook, `agent.launch.before`, which Orca runs before it starts an agent. The plugin never refuses or
-changes the agent's command: it only adds `KANVAS_BOARD` to the environment of an agent started in a worktree of a local
+It also handles one hook, `agent.launch.before`, which Orca runs before it starts an agent in a terminal (not in its
+chat view). The plugin never refuses or changes the agent's command: it only adds `KANVAS_BOARD` to the environment of
+an agent started in a worktree of a local
 project with a board (see [docs/agents.md](docs/agents.md#agents-in-worktrees)). It answers within 1.5 seconds; on any
 error the launch goes on unchanged.
 
@@ -110,16 +112,12 @@ terminals and runs no commands, except one, only when you configure agent approv
 - One board per project: the `kanvas.json` at the root of its main checkout, which the repository's worktrees share.
   When the main checkout has none and several worktrees have copies of one board (the same `kanvas.kanvas`, for
   example a committed board), each copy is offered on its own, named by its worktree and folder, and opens and saves
-  only that copy. The status bar counts such copies once, from the copy changed last.
-- `KANVAS_BOARD` reaches only agents that Orca starts in a terminal (a new tab, a new workspace, the CLI, automations,
-  orchestration). Agents in Orca's chat view do not get it: Orca's launch hook covers agent terminals only. An agent
-  you start by hand in a terminal, a session Orca restores, and one started before updating
-  still use the nearest `kanvas.json` (or find none): there, run this in the worktree before starting the agent (bash
-  or zsh):
-
-  ```bash
-  export KANVAS_BOARD="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/kanvas.json"
-  ```
+  only that copy. The status bar counts such copies once, from the original (the one with the oldest
+  `kanvas.kanvas`); the menu marks the others as `copy`.
+- `KANVAS_BOARD` reaches the agents Orca starts in a terminal (a new tab, a new workspace, the CLI, automations,
+  orchestration): Orca runs its launch hook for agent terminals only. Agents in Orca's chat view, agents you start by
+  hand, sessions Orca restores and ones started before updating are given the board's path instead; see
+  [docs/agents.md](docs/agents.md#agents-in-orcas-chat-view-or-started-by-hand).
 - Kanvas's own server mode (`kanvas serve`), its phone access and its export are not part of this plugin; use the
   Kanvas CLI for them.
 - The page is the Kanvas 0.5.0 page. A newer Kanvas CLI keeps working as long as the board format stays the same;

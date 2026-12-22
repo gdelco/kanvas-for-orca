@@ -52,12 +52,24 @@ already set for that launch. The launch itself is never refused or changed other
 board, nothing is added: an agent in a worktree uses that worktree's copy, which the board menu offers as a board of its
 own.
 
-Limits: this goes through Orca's agent launch hook, so it covers agents Orca starts in a terminal (a new agent tab, a
-new workspace with an agent, `orca` CLI launches, automations and orchestration), also in worktrees made before you
-installed the plugin. It does not reach an agent in Orca's chat view (the hook covers agent terminals only), an agent
-you start by hand in a terminal, a session Orca restores after a restart, or one started
-before you updated to Kanvas for Orca 1.1.0. For those, set it in the terminal before starting the agent; from any
-worktree, in bash or zsh, this points at the main checkout's board:
+This goes through Orca's agent launch hook, which Orca runs for agents it starts in a terminal (a new agent tab, a new
+workspace with an agent, `orca` CLI launches, automations and orchestration), also in worktrees made before you
+installed the plugin.
+
+#### Agents in Orca's chat view, or started by hand
+
+Orca does not run the launch hook for agents in its chat view, so they do not get `KANVAS_BOARD`; neither does an agent
+you start by hand, a session Orca restores after a restart, or one started before you updated to Kanvas for Orca 1.1.0.
+Give these agents the board's path: the Kanvas CLI takes `--board <path>` on every command. For example, tell the
+agent (with the absolute path of your project's `kanvas.json`):
+
+```text
+Our Kanvas board is /absolute/path/to/project/kanvas.json. Run every Kanvas command with that board, as
+kanvas --board /absolute/path/to/project/kanvas.json <command>, and never use the kanvas.json of this worktree.
+```
+
+In a terminal you start yourself, you can set it once before starting the agent instead; from any worktree, in bash or
+zsh, this points at the main checkout's board:
 
 ```bash
 export KANVAS_BOARD="$(git worktree list --porcelain | sed -n '1s/^worktree //p')/kanvas.json"

@@ -116,14 +116,15 @@ function tools(b) {
 // The page as Orca shows it: plugin files under the frame CSP, `orca` defined before any page script, the worker
 // behind `orca.plugin.request`. `hold` delays the worker's answers to board reads, to time an agent's write.
 // `results` replaces host answers (another workspace list); `launcher` is the document of the editor opened.
-async function openPlugin(b, dir, { results = {}, launcher = null, before = null } = {}) {
+async function openPlugin(b, dir, { results = {}, launcher = null, before = null, lose = null } = {}) {
   const host = mockHost({ capabilities: ['workspace:read', 'workspace:write'], results: {
     'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }], truncated: false },
     'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'trailhead', terminals: [] },
     ...results,
   } })
   const worker = await mountWorker(main, { host })
-  const state = { refused: [], problems: [], writes: [], hold: null, worker }
+  // `lose(name)` true: that request is lost, as when the worker restarts while it runs; it never gets an answer.
+  const state = { refused: [], problems: [], writes: [], hold: null, worker, lose }
   await b.send('Page.enable')
   await b.send('Runtime.enable')
   await b.send('Log.enable')
@@ -131,11 +132,18 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
   await b.send('Runtime.addBinding', { name: 'orcaRequest' })
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     const waiting = new Map(); let n = 0
-    window.__orcaReply = (id, ok, value) => { const p = waiting.get(id); waiting.delete(id); ok ? p.resolve(value) : p.reject(Object.assign(new Error(value.message), { code: value.code })) }
+    window.__orcaReply = (id, ok, value) => { const p = waiting.get(id); if (!p) return; waiting.delete(id); ok ? p.resolve(value) : p.reject(Object.assign(new Error(value.message), { code: value.code })) }
     const on = []
     window.__orcaPost = (event, payload) => on.filter((x) => x[0] === event).forEach((x) => x[1](payload))
     window.orca = { document: { session: async () => ({ value: new URLSearchParams(location.search).get('l') ?? 'sample fixture launcher', readOnly: false, change() {}, onReplace() { return { dispose() {} } } }) },
-      plugin: { request: (name, input) => new Promise((resolve, reject) => { const id = ++n; waiting.set(id, { resolve, reject }); orcaRequest(JSON.stringify({ id, name, input })) }), on: (event, handler) => { on.push([event, handler]); return { dispose() {} } } },
+      // As Orca's: an abort or the timeout ends the wait for an answer.
+      plugin: { request: (name, input, opts = {}) => new Promise((resolve, reject) => {
+        const id = ++n, end = (e) => { if (waiting.delete(id)) reject(e) }
+        waiting.set(id, { resolve, reject })
+        opts.signal?.addEventListener('abort', () => end(new DOMException('aborted', 'AbortError')))
+        if (opts.timeoutMs) setTimeout(() => end(Object.assign(new Error('timed out'), { code: 'timeout' })), opts.timeoutMs)
+        orcaRequest(JSON.stringify({ id, name, input }))
+      }), on: (event, handler) => { on.push([event, handler]); return { dispose() {} } } },
       shell: { openExternal: async (url) => { (window.__opened ||= []).push(url); return { opened: true } } } }
   })()` })
   b.on(async (m) => {
@@ -152,6 +160,7 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
       }
     } else if (m.method === 'Runtime.bindingCalled' && m.params.name === 'orcaRequest') {
       const { id, name, input } = JSON.parse(m.params.payload)
+      if (state.lose?.(name)) return
       if (name === 'board.read' && state.hold) await state.hold
       let ok = true, value
       try { value = await worker.request(name, input, { panel: 'board' }) } catch (e) { ok = false; value = { message: e.message, code: e.code } }
@@ -594,6 +603,101 @@ test('a hidden tab of a board copied in two worktrees waits to be shown, then op
   } finally {
     await b.close()
     for (const d of [X, Y]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
+// Orca restarts the plugin's worker when it loads or updates the plugin: a request that was running then gets no
+// answer. A tab opening at that moment shows why, and opens the board by itself once the worker answers, or at once
+// with Open Kanvas or Try again; a tab with its board open rides it out with its unsaved text.
+test('a tab whose first read is lost while the plugin restarts recovers by itself, with Open Kanvas or Try again; an open tab keeps its draft', { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-lost-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  let losing = 1
+  const b = await browser()
+  try {
+    const t = tools(b)
+    await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `window.__vis = sessionStorage.vis || 'visible'; Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => window.__vis })` })
+    const state = await openPlugin(b, dir, { lose: (name) => name === 'board.read' && losing-- > 0, results: { 'workspace.open': { opened: true }, 'editor.open': { opened: true }, 'statusBar.update': { ok: true } } })
+    const failed = `!document.getElementById('welcome').hidden && document.querySelector('.welcome-card [role=status]')?.textContent.includes('did not answer while this tab opened')`
+    const board = `document.querySelectorAll('#cards .card').length > 5 && document.getElementById('welcome').hidden`
+    // 1. The first read never answers: after the page's 10 s the tab says what happened, then the board comes by itself.
+    await t.until(failed, 'the reason, after the lost read', 15000)
+    assert.equal(await t.evaluate(`document.querySelector('.welcome-card button').textContent`), 'Try again')
+    await t.until(board, 'the board, by itself', 8000)
+    // 2. Hidden (another tab shown), so no try comes by itself: Open Kanvas brings it.
+    await t.evaluate(`sessionStorage.vis = 'hidden'`)
+    losing = 1
+    await b.send('Page.reload')
+    await t.until(failed, 'the reason again', 15000)
+    await sleep(4000)
+    assert.equal(await t.evaluate(board), false, 'a hidden tab waits')
+    await state.worker.command('open')
+    for (const p of state.worker.posts.splice(0)) await t.evaluate(`__orcaPost(${JSON.stringify(p.event)}, ${JSON.stringify(p.payload)})`)
+    await t.until(board, 'the board, with Open Kanvas', 3000)
+    // 3. The same, with the Try again button.
+    losing = 1
+    await b.send('Page.reload')
+    await t.until(failed, 'the reason once more', 15000)
+    await t.click('.welcome-card button')
+    await t.until(board, 'the board, with Try again', 3000)
+    // 4. A tab with its board open: a lost read (the worker restarting) shows it lost sync, then it syncs again, and
+    // a note being written stays as it is.
+    await t.evaluate(`sessionStorage.vis = 'visible'; window.__vis = 'visible'`)
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live'`, 'sync Live')
+    await t.click('#cards .card[data-id="MP-04"]')
+    await t.until(`document.querySelector('#panel textarea[aria-label="New note"]')`, 'note field')
+    await t.evaluate(`document.querySelector('#panel textarea[aria-label="New note"]').focus()`)
+    await b.send('Input.insertText', { text: 'unsaved draft' })
+    losing = 1
+    await t.until(`document.querySelector('#sync .label').textContent !== 'Live'`, 'sync lost', 15000)
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live'`, 'sync Live again', 5000)
+    assert.equal(await t.evaluate(`document.querySelector('#panel textarea[aria-label="New note"]').value`), 'unsaved draft')
+    assert.deepEqual(state.problems.filter((p) => !/no board from the page or server/.test(p)), [])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a tab opened while the worker does not answer finds its board once it does, and Approve saves', { skip, timeout: 150000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-down-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const listed = { workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }], truncated: false }
+  let down = true, empty = false
+  const b = await browser()
+  try {
+    const t = tools(b)
+    const state = await openPlugin(b, dir, { lose: () => down, results: { 'workspace.list': () => (empty ? { workspaces: [], truncated: false } : listed) } })
+    const failed = `!document.getElementById('welcome').hidden && !!document.querySelector('.welcome-card button')`
+    // In Graph, or in Board: the page remembers the view across the reload below.
+    const board = `document.querySelectorAll('#cards .card, #kanban .kcard').length > 5 && document.getElementById('welcome').hidden`
+    // 1. Not one answer, not even where the board is: the tab says why, then opens the board once the worker answers.
+    await t.until(failed, 'the reason, with no answer', 15000)
+    down = false
+    await t.until(board, 'the board once the worker answers', 20000)
+    await t.key('b', 'KeyB')
+    await t.until(`document.querySelector('#kanban .kcard[data-id="AP-03"]')`, 'board view')
+    await sleep(400)
+    await t.click('#kanban .kcard[data-id="AP-03"]')
+    await t.until(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve')`, 'Approve in the panel')
+    await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)
+    await t.until(`document.querySelector('#toasts').textContent.includes('Approved AP-03')`, 'approved toast')
+    for (let i = 0; i < 40 && task(dir, 'AP-03').state === 'proposed'; i++) await sleep(100)
+    assert.equal(task(dir, 'AP-03').state, 'todo')
+    // 2. The worker answers, but Orca does not list this workspace yet, for longer than the tab looks for its board:
+    // it asks again, and opens the board once the workspace is listed.
+    empty = true
+    await b.send('Page.reload')
+    await t.until(failed, 'the reason, no workspace yet', 15000)
+    await sleep(8000)
+    empty = false
+    await t.until(board, 'the board once its workspace is listed', 15000)
+    assert.deepEqual(state.problems.filter((p) => !/no board from the page or server/.test(p)), [])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 

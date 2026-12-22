@@ -6006,7 +6006,7 @@ async function boot() {
   } catch (e) {
     console.warn("Kanvas: no board from the page or server", e);
   }
-  if (!store) orcaKanvasFailed();
+  if (!store) orcaKanvasFailed(() => open(serverStore()));
   poll();
   refreshBoards().then(watchOthers);
   setInterval(() => { if (document.visibilityState === "visible") refreshBoards(); }, 5000);

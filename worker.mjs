@@ -175,7 +175,8 @@ export function humanName(board, folder) {
 /** Which of the boards found are offered: one per project, so development worktrees of a project (a branch with
  *  the same committed board) do not show next to it; the project's own folder (its main checkout) wins, else they
  *  all stay, told apart by their names and folders, also copies with the same launcher text (board.locate tells
- *  their tabs apart). */
+ *  their tabs apart). Among copies, the one whose launcher is oldest (`born`) is the original: it comes first and is
+ *  the one counted; the others are marked `copy`. Only for order and counts, never for where anything is written. */
 export function pickBoards(found, { roots }) {
   const byProject = new Map()
   for (const b of found) {
@@ -187,7 +188,12 @@ export function pickBoards(found, { roots }) {
     const own = list.find((b) => b.path === roots.get(project))
     return own ? [own] : list
   })
-  return kept.sort((a, b) => a.label.localeCompare(b.label) || a.detail.localeCompare(b.detail))
+  const age = (a, b) => a.born - b.born || a.path.localeCompare(b.path)
+  const marked = kept.map((b) => {
+    const original = kept.filter((x) => x.launcher === b.launcher).sort(age)[0]
+    return original === b ? b : { ...b, copy: true, detail: `copy · ${b.detail}` }
+  })
+  return marked.sort((a, b) => a.label.localeCompare(b.label) || (a.copy ? 1 : 0) - (b.copy ? 1 : 0) || a.detail.localeCompare(b.detail))
 }
 
 /** A board title from the person: one line of at most 80 characters. */
@@ -262,7 +268,9 @@ export default function activate(orca) {
     try {
       const launcher = await fs.readFile(path.join(w.path, LAUNCHER), 'utf8')
       const real = await fs.realpath(w.path)
-      return { id: w.id, kind: w.kind, projectId: w.projectId ?? null, path: w.path, real, launcher,
+      // When the launcher was made (else last changed, where the system does not say): orders copies of a board.
+      const st = await fs.stat(path.join(w.path, LAUNCHER))
+      return { id: w.id, kind: w.kind, projectId: w.projectId ?? null, path: w.path, real, launcher, born: st.birthtimeMs || st.mtimeMs,
         label: humanName(board, path.basename(real)), detail: `${w.name} · ${tilde(w.path)}` }
     } catch { return null }
   }
@@ -283,7 +291,8 @@ export default function activate(orca) {
   async function recount() {
     const list = !offered || Date.now() - listed > LIST_MS ? await boards() : offered
     const counts = []
-    for (const b of list) {
+    // Copies of one board (the same launcher text, as in several worktrees of a branch) count once: the original.
+    for (const b of list.filter((x) => !x.copy)) {
       const file = path.join(b.path, BOARD)
       const st = await fs.stat(file).catch(() => null)
       if (!st) continue
@@ -294,12 +303,7 @@ export default function activate(orca) {
         c = { key, ...(board ? waiting(board) : { asks: 0, reviews: 0 }) }
         seen.set(file, c)
       }
-      // Copies of one board (the same launcher text, as in several worktrees of a branch) count once: the copy
-      // changed last.
-      const other = counts.findIndex((x) => x.launcher === b.launcher)
-      if (other >= 0 && counts[other].at >= st.mtimeMs) continue
-      if (other >= 0) counts.splice(other, 1)
-      counts.push({ launcher: b.launcher, at: st.mtimeMs, label: b.label, asks: c.asks, reviews: c.reviews })
+      counts.push({ label: b.label, asks: c.asks, reviews: c.reviews })
     }
     count = countItem(counts)
     if (note === NONE_NOTE && list.length) note = null // a board was made since
@@ -315,7 +319,8 @@ export default function activate(orca) {
   counter = setInterval(tick, COUNT_MS)
   counter.unref?.()
 
-  // Agents started in a worktree of a project with a board write to that board, not to the worktree's own copy of
+  // Agents Orca starts in a terminal (Orca runs this hook for agent terminals only, not for its chat view), in a
+  // worktree of a project with a board, write to that board, not to the worktree's own copy of
   // kanvas.json: the Kanvas CLI takes KANVAS_BOARD before the nearest kanvas.json. The board is the one at the
   // project's own folder as Orca lists it, never a path read from a repository or a board. The hook never refuses a
   // launch and never holds it long: with any doubt, an error or after 1.5 s, the launch goes on unchanged.
@@ -496,7 +501,10 @@ export default function activate(orca) {
   async function openBoard() {
     const list = await boards()
     const ctx = await call('workspace.readContext').catch(() => null)
-    const ways = { 'focused workspace': (b) => b.id === ctx?.workspaceId, 'last chosen': (b) => b.id === last, 'first board': () => true }
+    // A copy of a board chosen last gives way to its original here; a tab of the copy stays as it is.
+    const chosen = list.find((b) => b.id === last)
+    const again = chosen?.copy ? list.find((b) => !b.copy && b.launcher === chosen.launcher) ?? chosen : chosen
+    const ways = { 'focused workspace': (b) => b.id === ctx?.workspaceId, 'last chosen': (b) => b === again, 'first board': () => true }
     const via = Object.keys(ways).find((why) => list.some(ways[why]))
     const target = via && list.find(ways[via])
     if (!target) return null

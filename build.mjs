@@ -24,7 +24,7 @@ export const PATCHES = [
   // Start-up: the editor frame is not served over http, but the server store is the one to use.
   ['else if (location.protocol.startsWith("http")) await open(serverStore());', 'else await open(serverStore()); // orca: always the worker'],
   // No welcome screen (it offers browser file pickers): say why the board did not open.
-  ['if (!store) showWelcome();', 'if (!store) orcaKanvasFailed();'],
+  ['if (!store) showWelcome();', 'if (!store) orcaKanvasFailed(() => open(serverStore()));'],
   // Images come from the worker as blob: URLs.
   ['imageUrl: (ref) => ref,', 'imageUrl: (ref) => orcaKanvasImage(ref, () => render()),'],
   // Phone access needs the Kanvas server.

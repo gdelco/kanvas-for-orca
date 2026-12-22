@@ -11,7 +11,7 @@
   // The page's own helpers (build.mjs hands them over), for the menu and the dialog this file adds.
   const kanvas = () => page.orcaKanvasPage
   /** @returns {Promise<any>} */
-  const ask = (name, input, signal) => orca.plugin.request(name, Object.assign({ workspace, launcher }, input), { timeoutMs: 20000, signal })
+  const ask = (name, input, signal, timeoutMs = 20000) => orca.plugin.request(name, Object.assign({ workspace, launcher }, input), { timeoutMs, signal })
   // The board is the one next to the launcher this editor opened (its document, read through Orca's document
   // session and never changed), fixed for as long as the editor stays open. At a cold start the worker or the
   // workspace list may not be ready yet, so the first answer is waited for a little. A tab that is not shown (another
@@ -21,11 +21,11 @@
     if (document.visibilityState !== 'hidden') return r(undefined)
     document.addEventListener('visibilitychange', function on() { if (document.visibilityState !== 'hidden') { document.removeEventListener('visibilitychange', on); r(undefined) } })
   })
-  const located = (async () => {
+  const locate = async () => {
     const doc = await orca.document.session()
     for (let i = 0; ; i++) {
       try {
-        const r = await ask('board.locate', { launcher: doc.value })
+        const r = await ask('board.locate', { launcher: doc.value }, undefined, 5000)
         workspace = r.workspace
         launcher = doc.value
         folder = r.folder || ''
@@ -37,8 +37,14 @@
         await shown()
       }
     }
-  })()
+  }
+  // Asked again after a failure (the worker restarting as the tab opened), not after a success.
+  let located = locate()
   located.catch(() => {})
+  const whereabouts = () => (located = located.catch(() => locate()))
+  // The page gives up on a read after 10 s: finding the board counts in that time too.
+  const within = (/** @type {Promise<any>} */ p, /** @type {AbortSignal | undefined} */ signal) => !signal ? p
+    : Promise.race([p, new Promise((_, reject) => signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }))])
 
   const reply = (r, body) => (lastError = r.status < 300 || r.status === 304 ? null : r.error || null, new Response(r.status === 304 ? null : body ?? r.text ?? JSON.stringify({ error: r.error }),
     { status: r.status, headers: Object.assign({ 'Content-Type': 'application/json' }, r.etag ? { ETag: r.etag } : {}) }))
@@ -63,19 +69,19 @@
     const u = String(url instanceof Request ? url.url : url)
     const method = (opts.method || 'GET').toUpperCase(), headers = new Headers(opts.headers)
     if (u === 'api/board') {
-      await located
+      await within(whereabouts(), opts.signal)
       // An explicit approval (see orcaKanvasApproval) names its tasks; the worker checks this very write approved them.
       const approve = headers.get('X-Kanvas-Approve')
       if (method === 'PUT') return reply(await ask('board.write', Object.assign({ ifMatch: headers.get('If-Match'), text: String(opts.body) }, approve ? { approve: approve.split(' ') } : {})))
       return reply(await ask('board.read', { ifNoneMatch: headers.get('If-None-Match') }, opts.signal))
     }
     if (u === '/api/boards' && method === 'GET') {
-      await located
+      await whereabouts()
       try { return reply({ status: 200 }, JSON.stringify(await ask('boards.list', {}))) }
       catch (e) { return reply({ status: 503, error: e.message }) }
     }
     if (u === 'api/files' && method === 'POST') {
-      await located
+      await whereabouts()
       try { return reply({ status: 200 }, JSON.stringify({ path: await upload(opts.body) })) }
       catch (e) { return reply({ status: 400, error: e.message }) }
     }
@@ -90,7 +96,7 @@
     if (images.has(ref)) return images.get(ref)
     images.set(ref, null)
     ;(async () => {
-      await located
+      await whereabouts()
       const parts = []
       let type = null
       for (let offset = 0, size = 1; offset < size;) {
@@ -125,7 +131,10 @@
     for (let i = 0; i < 30 && document.visibilityState === 'hidden'; i++) await wait()
     if (kanvas() && document.visibilityState !== 'hidden') await kanvas().showBoardMenu()
   }
-  orca.plugin.on?.('selector', (/** @type {any} */ p) => { if (workspace && p?.workspace === workspace) showSelector() })
+  orca.plugin.on?.('selector', (/** @type {any} */ p) => {
+    if (failed) failed()
+    else if (workspace && p?.workspace === workspace) showSelector()
+  })
   // Another board opens in its own tab; this one, its edits and its sync stay as they are.
   page.orcaKanvasGo = (b) => ask('board.open', { target: b.name })
   // The same rule as humanName() in worker.mjs: the board's title, else its folder's name.
@@ -165,17 +174,47 @@
     catch (e) { toast(`Could not create the board: ${e.message}`, 'error'); return page.orcaKanvasCreate(again) }
   }
 
-  // Shown instead of the welcome screen, which offers browser-only ways to open a board.
-  page.orcaKanvasFailed = async () => {
-    let why = 'Kanvas could not read the board.'
-    try { await located } catch (e) { why = e.message }
-    const w = document.getElementById('welcome'), card = document.createElement('div'), h = document.createElement('h1'), p = document.createElement('p')
+  // Shown instead of the welcome screen, which offers browser-only ways to open a board. A board that could not be
+  // read as the tab opened (Orca starting or reloading the plugin at that moment, for example) is read again: every
+  // 3 s while the tab is shown, when it is shown or focused again, when Open Kanvas opens it, and with Try again. Only
+  // this state retries by itself; a board already open keeps its own sync, and its unsaved edits.
+  /** @type {null | (() => void)} */
+  let failed = null
+  page.orcaKanvasFailed = async (/** @type {() => Promise<void>} */ retry) => {
+    let why = null
+    // The worker's own refusal says what to do; a board still being looked for does not wait here.
+    try { await Promise.race([located, null]) } catch (e) { if (e?.code === 'action_failed' || e?.code === 'conflict') why = e.message }
+    const w = document.getElementById('welcome'), card = document.createElement('div'), h = document.createElement('h1')
+    const p = document.createElement('p'), again = document.createElement('button')
     card.className = 'welcome-card'
     h.append(document.querySelector('.logo').cloneNode(true), 'Kanvas')
-    p.textContent = lastError || why
-    card.append(h, p)
+    p.setAttribute('role', 'status')
+    p.textContent = lastError || why || 'Kanvas for Orca did not answer while this tab opened (Orca may have been starting or reloading the plugin). This tab tries again by itself. If the board does not appear, check that Kanvas for Orca is enabled in Orca\'s plugins, then choose Try again.'
+    again.type = 'button'
+    again.textContent = 'Try again'
+    card.append(h, p, again)
     w.replaceChildren(card)
     w.hidden = false
+    let busy = false
+    const timer = setInterval(() => { if (document.visibilityState !== 'hidden') failed?.() }, 3000)
+    const on = () => { if (document.visibilityState !== 'hidden') failed?.() }
+    failed = async () => {
+      if (busy) return
+      busy = true
+      again.disabled = true
+      try {
+        await retry()
+        failed = null
+        clearInterval(timer)
+        document.removeEventListener('visibilitychange', on)
+        removeEventListener('focus', on)
+      } catch (e) { /* still unreachable: the next try comes */ }
+      busy = false
+      again.disabled = false
+    }
+    again.addEventListener('click', () => failed?.())
+    document.addEventListener('visibilitychange', on)
+    addEventListener('focus', on)
   }
 
   // Links in descriptions and notes open in the default browser, with Orca asking first as it does for plugins.
