@@ -62,15 +62,24 @@ Orca then creates a workspace named after the card (`ap-04-3f9c1e`), a new branc
 The agent needs the Kanvas CLI installed. Because every command names the board, it changes this board wherever it works;
 the workspace also gives `KANVAS_BOARD` to the agents Orca starts there later in a terminal.
 
-With a model chosen, the launch goes through Orca's CLI (`orca worktree create`), because the plugin API takes no model: it
-must be on `PATH`, or named in `orcaCli` of the [config](#set-it-up). Everything below is the same. One difference: when
-Orca cannot make the workspace or start the agent, that command often says only that it failed. The page then tells you so,
-and starting once with the model on **Default** gives Orca's own reason. If the workspace is there with a terminal in it,
-the agent may be running, so the card waits as if Orca had not answered.
+With a model chosen, the launch goes through Orca's CLI (`orca worktree create`), because the plugin API takes no
+model: it must be on `PATH`, or named in `orcaCli` of the [config](#set-it-up). Everything below is the same. One
+difference: when Orca cannot make the workspace or start the agent, that command often says only that it failed. The
+page then tells you so; start once with the model on **Default** and, if that fails too, look for the reason in the
+plugin's log. If the workspace is there with a terminal in it, the agent may be running, so the card waits as if Orca
+had not answered.
 
 The new branch starts from the project's base branch: the one set in Orca, or its remote's, or `main` or `master`. When
 Orca finds none (for example a project with no remote whose only branch is `development`), it starts from the branch the
-project's main checkout is on. If that one is on no branch, nothing is created and the page says so.
+project's main checkout is on. If that one is on no branch, nothing is created and the page says so. Only Orca's CLI shows
+the base set in Orca: without the CLI, the plugin does not choose a branch in such a project, so as not to replace yours.
+The agent then starts from the base set in Orca, and with none set nothing is created and the page asks you to choose it:
+**Default worktree base**, in Orca's settings for the project.
+
+Orca does not tell plugins why most launches fail: the page can only say **Orca could not complete this action**. The
+reason is in the plugin's log, in the line of `workspace.create:`. To see it, open **Plugins** in Orca's settings and
+choose **View logs** in the menu of Kanvas for Orca, or run `orca plugin logs <plugin>` with the name that `orca plugin
+list` gives it.
 
 Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
 one agent at a time: a double click, a second tab or a retry does not start another one.
@@ -126,7 +135,7 @@ installed the plugin.
 #### Agents in Orca's chat view, or started by hand
 
 Orca does not run the launch hook for agents in its chat view, so they do not get `KANVAS_BOARD`; neither does an agent
-you start by hand, a session Orca restores after a restart, or one started before you updated to Kanvas for Orca 1.1.0.
+you start by hand, a session Orca restores after a restart, or one started before you updated to Kanvas for Orca 1.2.0.
 Give these agents the board's path: the Kanvas CLI takes `--board <path>` on every command. For example, tell the
 agent (with the absolute path of your project's `kanvas.json`):
 
@@ -240,9 +249,9 @@ read again at each approval: changes apply at once, no restart needed.
 **3. Check it.** The **Kanvas** panel shows **Agent approvals: on** and the number of boards. Approve a card in a test
 board and watch the automation run in Orca.
 
-**Set up before 1.1.0?** Your automation's prompt names the receiver inside the plugin's install folder, which changes
+**Set up before 1.2.0?** Your automation's prompt names the receiver inside the plugin's install folder, which changes
 with every version. It keeps working as long as that folder exists, but each update installs in a new one. Once Kanvas
-for Orca 1.1.0 has started, `~/.kanvas-for-orca/approvals.mjs` exists: edit the automation's prompt in Orca's
+for Orca 1.2.0 has started, `~/.kanvas-for-orca/approvals.mjs` exists: edit the automation's prompt in Orca's
 Automations page (or with `orca automations edit <id> --prompt ...`) and replace the old path with that one.
 
 ### Turn it off

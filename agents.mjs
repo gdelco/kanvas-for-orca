@@ -17,6 +17,10 @@ const GRACE_MS = 5 * 60000
 const UNSURE = ['timeout', 'unavailable', 'cancelled']
 // What Orca's CLI answers when it cannot tell how a launch ended.
 const UNKNOWN = 'agent_session_operation_unknown'
+// Orca hides from plugins the reason of most errors, but writes it in the plugin's log (`workspace.create: ...`), which
+// `orca plugin logs` prints too.
+const MASKED = /^Orca could not complete this action/
+const LOG = "the plugin's log: in Orca's settings, Plugins, the menu of Kanvas for Orca, View logs"
 const KEY = 'agents/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
 const fail = (code, message) => Object.assign(new Error(message), { code })
@@ -82,14 +86,17 @@ export async function installedAgents() {
 }
 
 /** The branch a new one can start from in a project where Orca knows none: the one its main checkout is on. Orca looks for
- *  the refs in KNOWN, or the base set in the project's settings, and else makes nothing. `null` when Orca finds its own.
- *  @returns {Promise<string | null>} */
+ *  the refs in KNOWN, or the base set in the project's settings, and else makes nothing. `undefined` when Orca finds its
+ *  own; `null` when it may have one that only its CLI shows: the branch here must not take its place without a word.
+ *  @returns {Promise<string | null | undefined>} */
 async function baseOf(project, cli) {
   const KNOWN = ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master']
   const refs = await new Promise((resolve) => execFile('git', ['-C', project.path, 'for-each-ref', '--format=%(HEAD)%(refname)', 'refs/heads', ...KNOWN.slice(0, 3)],
     { timeout: 5000, maxBuffer: 1 << 24, windowsHide: true }, (err, out) => resolve(err ? null : out.trimEnd().split('\n'))))
-  if (!refs || refs.some((r) => KNOWN.includes(r.slice(1)))) return null
-  if (cli && (await runCli(cli, ['repo', 'show', `--repo=id:${project.id}`, '--json'], 5000).catch(() => null))?.repo?.worktreeBaseRef) return null
+  if (!refs || refs.some((r) => KNOWN.includes(r.slice(1)))) return undefined
+  const repo = cli && await runCli(cli, ['repo', 'show', `--repo=id:${project.id}`, '--json'], 5000).then((r) => r.repo, () => null)
+  if (!repo) return null
+  if (repo.worktreeBaseRef) return undefined
   const head = refs.find((r) => r.startsWith('*'))
   if (!head) throw fail('action_failed', `Orca does not know which branch to start from in ${project.name}: it has no origin, main or master, and its main checkout is not on a branch with commits. Check out a branch there, then start the agent again`)
   return head.slice('*refs/heads/'.length)
@@ -111,7 +118,7 @@ async function launchOn(cli, { project, name, base, agent, model, effort, prompt
     // apart. Orca's own answer is this code again, without its reason, or the reason in an Orca that does not hide it.
     // Any other cause may be a lost answer.
     const why = String(e.data?.cause ?? e.message)
-    if (why === UNKNOWN) throw fail('ended', 'Orca answered with an error, and its CLI does not say which. Try once with the model on Default: that way Orca gives the reason')
+    if (why === UNKNOWN) throw fail('ended', `Orca answered with an error, and its CLI does not say which. Try once with the model on Default: if that fails too, the reason is in ${LOG}`)
     throw fail(/^Could not (resolve a|look up the) default base/.test(why) ? 'ended' : 'unavailable', why.slice(0, 300))
   }
 }
@@ -234,8 +241,11 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         const p = (await offered()).find((x) => x.id === project)
         if (!p) throw fail('action_failed', 'That project is no longer one of the local Git projects in Orca; choose another')
         const now = await readyCard(board, id)
-        const cli = model && await findCli({ cli: (await readConfig())?.cli }, CLI).catch((e) => { throw fail('action_failed', `choosing a model needs Orca's CLI: ${e.message}`) })
-        const base = model && await baseOf(p, cli)
+        const cli = await readConfig().then((c) => findCli({ cli: c?.cli }, CLI)).catch((e) => {
+          if (model) throw fail('action_failed', `choosing a model needs Orca's CLI: ${e.message}`)
+          return null
+        })
+        const base = await baseOf(p, cli)
         const claimed = await withdraw(board, id)
         if (claimed) throw fail('conflict', `An automation run already claimed ${id} and may be about to start it. If that run is over, move the card to Proposed, approve it again and start the agent`)
         // Saved before Orca is asked, so a restart halfway never leaves an agent the card does not know of.
@@ -253,16 +263,11 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         post()
         let made
         try {
-          const params = { projectId: p.id, hostId: 'local', name, agent, prompt }
           made = model ? await launchOn(cli, { project: p.id, name, base, agent, model, effort, prompt })
-            : await call('workspace.create', params).catch(async (e) => {
-              // Refused before anything was made.
-              const from = /Could not resolve a default base ref/.test(e.message) && await baseOf(p)
-              if (!from) throw e
-              return call('workspace.create', { ...params, baseBranch: from })
-            })
+            : await call('workspace.create', { projectId: p.id, hostId: 'local', name, ...(base ? { baseBranch: base } : {}), agent, prompt })
         } catch (e) {
           orca.log(`${id}: ${agent} did not start: ${e.code ?? 'error'}: ${e.message}`)
+          e.message = e.message.replace(MASKED, (said) => `${said}. ${base === null ? `Orca finds no branch to start from in ${p.name} unless its settings in Orca name one, in "Default worktree base": choose it there and start the agent again. If it has one, the` : 'The'} reason is in ${LOG}`)
           // Orca names the workspace it had made at the end of its message; else it is looked for by its name.
           const [, told] = /; the workspace was created: (\S.*)$/s.exec(e.message) ?? []
           const list = await call('workspace.list').catch(() => null)
