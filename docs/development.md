@@ -62,7 +62,8 @@ orca plugin test .              # every test/*.test.mjs
   and the receiver's copy in the config folder, run directly and through a linked home folder.
 - `test/agents.test.mjs`: agents started from a card, against a stand-in Orca that names a worktree and a terminal
   differently in each place and after a restart: what the dialog offers, cards and projects refused, one agent per card,
-  a launch cut short, a slow project setup, a workspace without its agent, a board copied in two worktrees, closed
+  a launch cut short, a chosen model (the exact `orca worktree create` arguments, with a fake `orca-ide` program, and what
+  each of its answers means), a slow project setup, a workspace without its agent, a board copied in two worktrees, closed
   terminals, approvals waiting or claimed, and with `KANVAS_PY` the prompt's own commands from another project.
 - `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
 - `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the

@@ -162,7 +162,8 @@ export async function runAutomation(entry) {
   return { run: result?.runId ?? result?.run?.id ?? null, status: result?.run?.status ?? null }
 }
 
-/** Runs the Orca CLI with fixed arguments, no shell and a small environment of its own; its `result`, or why not. */
+/** Runs the Orca CLI, with no shell and a small environment of its own; its `result`, or why not: Orca's `code` for it,
+ *  or none when the CLI ended without an answer. */
 export function runCli(cli, args, timeout) {
   const keep = ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'XDG_RUNTIME_DIR', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'TEMP', 'TMP']
   const env = Object.fromEntries(keep.filter((k) => process.env[k]).map((k) => [k, process.env[k]]))
@@ -170,7 +171,7 @@ export function runCli(cli, args, timeout) {
     let out = null
     try { out = JSON.parse(stdout) } catch { /* not JSON */ }
     if (!err && out?.ok) return resolve(out.result)
-    reject(new Error(String(out?.error?.message || stderr || err?.message || 'no answer from the orca CLI').trim().split('\n')[0].slice(0, 300)))
+    reject(Object.assign(new Error(String(out?.error?.message || stderr || err?.message || 'no answer from the orca CLI').trim().split('\n')[0].slice(0, 300)), { code: out?.error?.code }))
   }))
 }
 

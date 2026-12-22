@@ -5,6 +5,7 @@
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, promises as fs, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,7 +28,11 @@ function setup() {
   process.env.KANVAS_FOR_ORCA_HOME = home
   // The CLI's answer to `agent installed`; on PATH only here, so no test asks the real one.
   const bin = tmp('bin'), cli = path.join(bin, 'orca-ide'), oldPath = process.env.PATH
-  writeFileSync(cli, `#!/bin/sh\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
+  // `worktree create` asks this process, as the real one asks Orca.
+  const sock = path.join(bin, 'sock')
+  writeFileSync(path.join(bin, 'ask.cjs'), `let said = ''; const s = require('node:net').connect(${JSON.stringify(sock)}); s.end(JSON.stringify(process.argv.slice(2)))
+s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said); process.exitCode = said.includes('"ok":true') ? 0 : 1 })`)
+  writeFileSync(cli, `#!/bin/sh\n[ "$1" = worktree ] && exec "${process.execPath}" "${bin}/ask.cjs" "$@"\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
   chmodSync(cli, 0o755)
   process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
   const file = path.join(dir, 'kanvas.json')
@@ -45,7 +50,12 @@ function setup() {
       { id: 'p-old', name: 'old', kind: 'git', path: '/srv/old', hostId: 'local', hidden: true },
     ],
     workspaces: [{ id: 'folder:board', kind: 'folder', name: 'notes', path: dir, projectId: 'p-notes', branch: null, hostId: 'local' }],
-    terminals: {}, agents: {}, n: 0, launched: [], storage: {},
+    terminals: {}, agents: {}, n: 0, launched: [], storage: {}, cliCalls: [],
+    /** What `worktree create` of the CLI does with its arguments; null is no answer. */
+    async cli(p) {
+      const { terminalId } = await orca.made(p, true)
+      return { ok: true, result: { launch: { worktreeId: `${p.projectId}::${orca.workspaces.at(-1).path}`, outcome: { kind: 'terminal', handle: terminalId }, receipt: { detail: 'requested' } } } }
+    },
     /** What workspace.create does, up to starting the agent; tests put another one in its place. */
     async create(p) { return orca.made(p, true) },
     async made(p, withAgent) {
@@ -77,6 +87,14 @@ function setup() {
     },
   }
   const dirs = [home, dir, app, site, bin], live = []
+  const server = createServer({ allowHalfOpen: true }, async (s) => {
+    let said = ''
+    for await (const d of s) said += d
+    const args = JSON.parse(said), of = (flag) => args.find((a) => a.startsWith(`--${flag}=`))?.slice(flag.length + 3)
+    orca.cliCalls.push(args)
+    const out = await orca.cli({ projectId: of('repo').replace(/^id:/, ''), name: of('name'), agent: of('agent'), prompt: of('prompt') })
+    s.end(out ? JSON.stringify(out) : '')
+  }).listen(sock)
   /** A worker, new or after a restart: the plugin's storage stays. */
   const mount = async () => {
     const known = (list, id) => { if (!orca.workspaces.some((w) => w.id === id)) throw hostError('action_failed', `No workspace ${id}`); return list[id] ?? [] }
@@ -100,6 +118,7 @@ function setup() {
   const creates = () => live.flatMap((w) => w.host.callsOf('workspace.create'))
   const cleanup = async () => {
     for (const w of live) await w.deactivate()
+    server.close()
     process.env.PATH = oldPath
     delete process.env.KANVAS_FOR_ORCA_HOME
     for (const d of dirs) rmSync(d, { recursive: true, force: true })
@@ -158,7 +177,7 @@ on('starting on a ready card: one workspace in the chosen project with that agen
   assert.match(call.name, /^ap-04-[0-9a-f]{6}$/)
   // The hook names the worktree another way than workspace.list does, before workspace.create has answered.
   assert.equal((await t.orca.launched[0].env).KANVAS_BOARD, t.file, 'the board is in another project')
-  assert.deepEqual((await t.ask('agent.state'))['AP-04'], { state: 'working', live: true, terminal: true, agent: 'claude', project: 'app', name: r.workspace, error: null })
+  assert.deepEqual((await t.ask('agent.state'))['AP-04'], { state: 'working', live: true, terminal: true, agent: 'claude', model: null, project: 'app', name: r.workspace, error: null })
   // Later agents in that workspace too; not in another one.
   const again = (id) => t.orca.worker.hooks.fire('agent.launch.before', { source: 'renderer', agent: 'codex', command: 'codex', env: {}, workspaceId: id, workspaceKind: 'worktree' })
   assert.equal((await again(`p-app::${t.orca.launched[0].cwd}`)).event.env.KANVAS_BOARD, t.file)
@@ -185,6 +204,93 @@ on('refused, starting nothing: a card that is not ready, a project not offered, 
   await assert.rejects(t.start(), /no longer in To do/)
   assert.deepEqual(t.creates(), [])
   assert.deepEqual(await t.ask('agent.state'), {})
+})
+
+on('a chosen model goes through Orca\'s CLI, each value in its own argument; the choice is remembered for each agent', async (t) => {
+  const prompt = `--yolo "x" $(touch /tmp/no) 'y'\n--model=other`
+  const args = (name, ...model) => ['worktree', 'create', '--repo=id:p-app', `--name=${name}`, '--no-parent', '--agent=claude', ...model, '--surface=terminal', `--prompt=${prompt}`, '--json']
+  const again = () => { t.orca.agents = {}; t.orca.terminals = {}; for (const w of t.orca.workspaces) { t.orca.agents[w.id] = []; t.orca.terminals[w.id] = [] } }
+  let r = await t.start({ prompt, model: 'claude-opus-5[1m]' })
+  assert.equal(r.error, null)
+  assert.deepEqual(t.orca.cliCalls, [args(r.workspace, '--model=claude-opus-5[1m]')])
+  assert.equal((await t.orca.launched[0].env).KANVAS_BOARD, t.file)
+  assert.deepEqual((await t.ask('agent.state'))['AP-04'], { state: 'working', live: true, terminal: true, agent: 'claude', model: 'claude-opus-5[1m]', project: 'app', name: r.workspace, error: null })
+  again()
+  r = await t.start({ prompt, model: 'opus', effort: 'xhigh' })
+  assert.deepEqual(t.orca.cliCalls[1], args(r.workspace, '--model=opus', '--effort=xhigh'))
+  assert.equal((await t.ask('agent.state'))['AP-04'].model, 'opus, xhigh')
+  assert.deepEqual(t.creates(), [], 'one way or the other, never both')
+  // Without them, as before.
+  again()
+  await t.start({ agent: 'codex', prompt, model: '', effort: '' })
+  assert.deepEqual([t.orca.cliCalls.length, t.creates().map((c) => ({ ...c, name: null }))], [2, [{ projectId: 'p-app', hostId: 'local', name: null, agent: 'codex', prompt }]])
+  // Another agent has its own, and an old one keeps its last, also after a restart.
+  await t.mount()
+  t.edit((b, task) => { task('BT-01').state = 'done' })
+  const { agent, agents } = await t.ask('agent.options', { task: 'BT-02' })
+  const [claude, codex] = agents
+  assert.deepEqual([agent, claude.model, claude.effort, codex.model, codex.effort], ['codex', 'opus', 'xhigh', '', ''])
+  assert.deepEqual([claude.models, claude.efforts], [['fable', 'opus', 'sonnet', 'haiku'], ['low', 'medium', 'high', 'xhigh', 'max']])
+  assert.ok(codex.efforts.includes('minimal') && !codex.models.length)
+  // One that cannot take a model in a new workspace says so by having no efforts.
+  rmSync(path.join(t.bin, 'orca-ide'))
+  assert.deepEqual((await t.ask('agent.options', { task: 'BT-02' })).agents.find((a) => a.id === 'opencode'), { id: 'opencode', name: 'OpenCode' })
+  await assert.rejects(t.start({ task: 'BT-02', model: 'opus' }), /needs Orca's CLI: .*not on PATH/)
+  assert.equal((await t.ask('agent.state'))['BT-02'], undefined)
+})
+
+on('a model or an effort that is not one reaches nobody', async (t) => {
+  for (const [input, why] of [
+    [{ model: '-p' }, /A model is/], [{ model: '--yolo' }, /A model is/], [{ model: 'a b' }, /A model is/], [{ model: 'a\nb' }, /A model is/], [{ model: 'a;b' }, /A model is/], [{ model: '$(x)' }, /A model is/], [{ model: 'x'.repeat(129) }, /A model is/], [{ model: ['opus'] }, /A model is/], [{ model: null }, /A model is/],
+    [{ effort: 'high' }, /only with a model/], [{ model: 'opus', effort: 'ultra' }, /does not take that effort/], [{ model: 'opus', effort: '--yolo' }, /does not take that effort/], [{ model: 'opus', effort: ['high'] }, /does not take that effort/],
+    [{ agent: 'opencode', model: 'a/b' }, /cannot start opencode on a chosen model/], [{ agent: 'constructor', model: 'x' }, /cannot start constructor/],
+  ]) await assert.rejects(t.start(input), why, JSON.stringify(input))
+  assert.deepEqual([t.orca.cliCalls, t.creates(), t.orca.storage], [[], [], {}])
+})
+
+on('on a chosen model the same holds: a refusal, a workspace without its agent, no answer, a restart, a double click', async (t) => {
+  const start = (input) => t.start({ model: 'haiku', effort: 'high', ...input }), state = async () => (await t.ask('agent.state'))['AP-04']
+  const link = () => Object.values(t.orca.storage).find((v) => v.cards).cards['AP-04']
+  const refused = (code, message) => ({ ok: false, error: { code, message } })
+  const { cli } = t.orca
+  // Refused: Orca's own words, and the card is as before.
+  t.orca.cli = async () => refused('invalid_argument', 'Agent claude model haiku does not support effort high.')
+  await assert.rejects(start(), /model haiku does not support effort high/)
+  assert.equal(await state(), undefined)
+  t.orca.cli = async () => refused('runtime_error', 'Setup decision required for this repository')
+  await assert.rejects(start(), /asks each time whether to run its setup script/)
+  assert.equal(await state(), undefined)
+  // Refused after it made the workspace: found by its name, and kept.
+  t.orca.cli = async (p) => { await t.orca.made(p, false); return refused('action_failed', 'claude could not start') }
+  assert.equal((await start()).error, 'claude could not start')
+  assert.deepEqual([(await state()).state, (await state()).error], ['failed', 'claude could not start'])
+  // The CLI does not know, or ended without a word, with or without a workspace: the card waits, and no second agent.
+  for (const made of [true, false]) {
+    for (const out of [refused('agent_session_operation_unknown', 'Orca could not confirm the launch outcome'), null]) {
+      t.orca.cli = async (p) => { if (made) await t.orca.made(p, false); return out }
+      const e = await start().catch((x) => x)
+      assert.equal(e.code, 'unavailable')
+      assert.deepEqual([(await state()).state, (await state()).error], ['starting', null])
+      await assert.rejects(start(), /already has an agent/)
+      link().at -= 6 * 60000
+      assert.equal((await state()).state, made ? 'closed' : 'lost')
+    }
+  }
+  // Two clicks while the project's setup runs, and the worker goes away before the end: the new one finds the agent.
+  let go, then
+  const setup = new Promise((r) => { go = r }), n = t.orca.cliCalls.length
+  t.orca.cli = async (p) => { then = structuredClone(t.orca.storage); await setup; return cli(p) }
+  const first = start()
+  await until(() => t.orca.cliCalls.length > n)
+  await assert.rejects(start(), /already starting/)
+  assert.equal((await state()).state, 'starting')
+  go()
+  assert.equal((await first).error, null)
+  t.orca.storage = then
+  await t.mount()
+  assert.deepEqual([(await state()).state, (await state()).terminal], ['working', true])
+  await assert.rejects(start(), /already has an agent/)
+  assert.equal(t.orca.cliCalls.length, n + 1)
 })
 
 on('nothing else starts an agent: approving, moving, YOLO and writes of the CLI or an agent', async (t) => {

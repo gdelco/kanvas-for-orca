@@ -32,9 +32,9 @@ that agents use to propose, start, note and finish work. This plugin opens that 
 - **Kanvas** in the status bar, with how many things wait for you across your boards (`Kanvas · 2`: agents waiting
   for your reply and tasks to review, as the board's bell counts them; each board in its tooltip), and **Open Kanvas**
   in the command palette.
-- **Start agent… on a ready card.** Choose the project, the agent and the prompt in a dialog, and confirm: Orca makes a
-  workspace there and starts the agent, which works on this card even when the board is in another project. Nothing
-  starts without that confirmation. See [docs/agents.md](docs/agents.md#start-an-agent-from-a-card).
+- **Start agent… on a ready card.** Choose the project, the agent (its model and effort too, if you want) and
+  the prompt in a dialog, and confirm: Orca makes a workspace there and starts the agent, which works on this card even
+  when the board is in another project. Nothing starts without that confirmation. See [docs/agents.md](docs/agents.md#start-an-agent-from-a-card).
 - **The card shows its agent and its pull request**: whether the agent you started from it is working, waiting for you
   or finished, with a click to its terminal; and a link for each pull or merge request in its notes or description.
 - **Agents in worktrees write to the project's board.** When Orca starts an agent in a terminal, in a worktree of a
@@ -86,7 +86,7 @@ In folders you chose for a board, in its own folder, and in the plugin storage O
 | `<project>/kanvas.kanvas` | A small text file that Orca opens with this plugin (an Orca file association, no data) | **Create board** or adding an existing board |
 | `<project>/kanvas-files/` | Images pasted into tasks and notes, named by a hash of their bytes | When you add an image |
 | `<project>/kanvas.json.lock`, `*.orca.tmp` | A lock shared with the CLI, and the temporary file of an atomic write | For a moment during each write |
-| The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When you confirm **Start agent…** |
+| The plugin's storage in Orca | Per board: its path and, for each card you started an agent from, the project, the agent, its model and effort, Orca's ids of its workspace and terminal, and what Orca said if the agent could not start. Also the last agent you chose, and the last model and effort for each. Never the prompt or the card's text, and none of it goes in `kanvas.json` | When you confirm **Start agent…** |
 | `~/.kanvas-for-orca/` | Agent approvals: your config and, per configured board, a registry of approvals and claims | Only if you turn agent approvals on |
 | `~/.kanvas-for-orca/approvals.mjs` | A copy of the agents' receiver at a path that stays the same across versions, replaced in one step when the plugin changes | Only once your approvals config exists |
 
@@ -107,12 +107,14 @@ below. It asks Orca for:
 - **workspace:create** and **agent:launch**, to create the workspace and start the agent that you confirm in **Start
   agent…**;
 - **agent:read**, to show on a card how the agent started from it is;
-- **storage:own**, to remember which agent each card has on this computer, and the last agent you chose.
+- **storage:own**, to remember which agent each card has on this computer, and the last agent, model and effort you
+  chose.
 
 Orca describes these capabilities by everything they allow (for example, renaming workspaces or focusing terminals);
 the plugin calls only `workspace.list`, `project.list`, `workspace.readContext`, `workspace.open`, `editor.open`,
 `statusBar.update`, `workspace.create`, `agents.list`, `terminal.list`, `terminal.focus` and its own storage. It calls
-`workspace.create` only when you press **Start agent** in the dialog: approving a card, YOLO, the Kanvas CLI and other
+`workspace.create`, or the command of Orca's CLI that does the same on a chosen model (below), only when you press **Start
+agent** in the dialog: approving a card, YOLO, the Kanvas CLI and other
 agents never do. It asks only about the workspaces of agents started from a card, never reads what is in a terminal, and
 hears of an agent's status changes through one event, `agent.status.changed`.
 
@@ -126,10 +128,19 @@ The board page runs in Orca's isolated editor frame under a strict Content Secur
 network and talks only to the plugin's worker. Links open in your browser, after Orca asks. The plugin does not look a
 pull request up: it only recognizes the shape of its address, and says nothing of its state.
 
-The plugin has no telemetry and makes no network requests. It runs only two commands, both of Orca's own CLI, with fixed
-arguments: `orca agent installed --json` when you open the **Start agent…** dialog, to list the agents this computer has
-(the plugin API has no way to ask); and, only when you configure agent approvals, `orca automations run --id
-<your automation> --json`, to start the automation you named.
+The plugin has no telemetry and makes no network requests. It runs only three commands, all of Orca's own CLI and without a
+shell:
+
+- `orca agent installed --json`, when you open the **Start agent…** dialog, to list the agents this computer has (the
+  plugin API has no way to ask);
+- `orca worktree create --repo=id:<project> --name=<workspace> --no-parent --agent=<agent> --model=<model>
+  --effort=<effort> --surface=terminal --prompt=<prompt> --json`, only when you press **Start agent** with a model chosen
+  (the plugin API takes none), instead of `workspace.create`. Orca takes it as a command of its CLI, not as
+  an action of the plugin. The prompt is an argument of that process: until Orca answers, which is after the project's
+  setup, any program or user of this computer that can list its processes can read it. Without a model, the prompt goes
+  through the plugin API;
+- `orca automations run --id <your automation> --json`, only when you configure agent approvals, to start the automation
+  you named.
 
 ## Limits
 

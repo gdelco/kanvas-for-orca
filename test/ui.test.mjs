@@ -172,6 +172,9 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
       } catch (e) { ok = false; value = { message: e.message, code: e.code, retryAfterMs: e.retryAfterMs } }
       if (name === 'board.write' && ok) state.writes.push(value.status)
       await b.send('Runtime.evaluate', { expression: `__orcaReply(${id}, ${ok}, ${JSON.stringify(value ?? null)})` })
+    } else if (m.method === 'Page.javascriptDialogOpening') {
+      // A reload before the page has the answer to its last save: Kanvas asks first, and the page answers nothing until then.
+      await b.send('Page.handleJavaScriptDialog', { accept: true })
     } else if (m.method === 'Runtime.exceptionThrown') state.problems.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
     else if (m.method === 'Log.entryAdded' && (m.params.entry.level === 'error' || /Content Security Policy/.test(m.params.entry.text))) state.problems.push(m.params.entry.text)
     else if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') state.problems.push(m.params.args.map((a) => a.value ?? a.description).join(' '))
@@ -485,7 +488,7 @@ test('board selector: from a chat, again in the open tab, A to B to A, unsaved t
     // B's tab: its own board, the same task ids, its own writes. A is untouched. (Here B replaces A's document, so
     // A's page asks first, for the unsaved note; in Orca A keeps its own tab and nothing asks.)
     const asked = []
-    b.on((m) => { if (m.method === 'Page.javascriptDialogOpening') { asked.push(m.params.type); b.send('Page.handleJavaScriptDialog', { accept: true }) } })
+    b.on((m) => { if (m.method === 'Page.javascriptDialogOpening') asked.push(m.params.type) })
     await b.send('Page.navigate', { url: `${ORIGIN}kanvas.html?l=${encodeURIComponent('wildflowers launcher')}` })
     assert.deepEqual(asked, ['beforeunload'])
     await t.until(`document.querySelector('.board-title')?.innerText.trim() === 'Wildflower survey' && document.querySelector('#cards .card[data-id="MP-04"]')`, 'Wildflower survey in its tab')
@@ -832,7 +835,12 @@ test('a tab that recovers by itself also shows the agent of a card', { skip, tim
 
 test('Start agent… on a ready card, its state and its pull request on the card: confirmed in the dialog, by mouse and keyboard, light and dark', { skip, timeout: 120000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-bin-')), oldPath = process.env.PATH
-  writeFileSync(path.join(bin, 'orca-ide'), `#!/bin/sh\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true},{"id":"codex","name":"Codex","default":false}]}}'\n`)
+  writeFileSync(path.join(bin, 'orca-ide'), `#!/bin/sh
+if [ "$1" = worktree ]; then
+  for a in "$@"; do case "$a" in --agent=*|--model=*|--effort=*) echo "$a" >> "${bin}/calls";; esac; done
+  echo '{"ok":false,"error":{"code":"invalid_argument","message":"Agent claude model haiku does not support effort high."}}'; exit 1
+fi
+echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":true},{"id":"codex","name":"Codex","default":false},{"id":"opencode","name":"OpenCode","default":false}]}}'\n`)
   chmodSync(path.join(bin, 'orca-ide'), 0o755)
   process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
@@ -908,10 +916,47 @@ test('Start agent… on a ready card, its state and its pull request on the card
     await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog')
     await sleep(300)
     assert.equal(await t.evaluate(`document.querySelectorAll('dialog[open]').length`), 1, 'a double click opens one')
-    const form = () => t.evaluate(`(() => { const f = document.querySelector('dialog[open] form'); return { project: f.project.value, projects: [...f.project.options].map((o) => o.text), agent: f.agent.value, prompt: f.prompt.value } })()`)
+    const form = () => t.evaluate(`(() => { const f = document.querySelector('dialog[open] form'); return { project: f.project.value, projects: [...f.project.options].map((o) => o.text), agent: f.agent.value, prompt: f.prompt.value, model: f.model.value, effort: f.effort.value, shown: f.model.checkVisibility(), models: [...f.model.list.options].map((o) => o.value), efforts: [...f.effort.options].map((o) => o.value), locked: f.effort.disabled } })()`)
+    const set = (name, value) => t.evaluate(`(() => { const x = document.querySelector('dialog[open] [name=${name}]'); x.value = ${JSON.stringify(value)}; x.dispatchEvent(new Event('input', { bubbles: true })); x.dispatchEvent(new Event('change', { bubbles: true })) })()`)
     const first = await form()
     assert.deepEqual([first.project, first.agent, first.projects], ['app', 'claude', ['Choose a project', 'trailhead-app · /srv/code/trailhead-app', 'trailhead-web · /srv/code/trailhead-web']])
     assert.ok(first.prompt.includes(`kanvas --board ${path.join(dir, 'kanvas.json')} show AP-04`) && !first.prompt.includes('Dim the screen'))
+    // The model and the effort: empty at first, the effort only with a model, and each agent with its own.
+    assert.deepEqual([first.model, first.effort, first.shown, first.locked, first.models], ['', '', true, true, ['fable', 'opus', 'sonnet', 'haiku']])
+    await set('model', 'haiku')
+    await set('effort', 'high')
+    await set('agent', 'codex')
+    const codex = await form()
+    assert.deepEqual([codex.model, codex.effort, codex.locked, codex.models], ['', '', true, []])
+    assert.ok(codex.efforts.includes('ultra') && !first.efforts.includes('ultra'))
+    await set('agent', 'opencode')
+    assert.equal((await form()).shown, false, 'Orca takes no model for this one here')
+    await set('agent', 'claude')
+    const back = await form()
+    assert.deepEqual([back.model, back.effort, back.locked, back.shown], ['haiku', 'high', false, true])
+    await set('model', '--yolo')
+    await t.click('dialog[open] button.primary')
+    await sleep(200)
+    assert.ok(await t.evaluate(`!!document.querySelector('dialog[open]') && !document.querySelector('dialog[open] [name=model]').validity.valid`), 'not a model')
+    await set('model', 'haiku')
+    if (shots) {
+      await t.evaluate(`document.querySelector('dialog[open] textarea').value = ${JSON.stringify(first.prompt.replaceAll(dir, '/home/me/plans/trailhead'))}`)
+      await both('agent-dialog-model')
+      await t.evaluate(`document.querySelector('dialog[open] textarea').value = ${JSON.stringify(first.prompt)}`)
+    }
+    // Orca refuses it: its reason, and the choice is still there.
+    await t.click('dialog[open] button.primary')
+    await t.until(`document.body.innerText.includes('No agent was started on AP-04: Agent claude model haiku does not support effort high.')`, 'why the model was refused')
+    assert.equal(readFileSync(path.join(bin, 'calls'), 'utf8'), '--agent=claude\n--model=haiku\n--effort=high\n')
+    assert.ok(await press('Start agent…'))
+    await enter()
+    await t.until(`document.querySelector('dialog[open] textarea')`, 'the dialog after the refusal')
+    const refused = await form()
+    assert.deepEqual([refused.agent, refused.model, refused.effort, refused.locked], ['claude', 'haiku', 'high', false])
+    await set('model', '')
+    assert.deepEqual([(await form()).locked, (await form()).effort], [true, ''])
+    await set('model', 'opus')
+    assert.equal((await form()).effort, 'high')
     await t.key('Escape', 'Escape', 27)
     await t.until(`!document.querySelector('dialog')`, 'closed')
     assert.deepEqual(host.callsOf('workspace.create'), [])
@@ -921,6 +966,7 @@ test('Start agent… on a ready card, its state and its pull request on the card
     assert.ok(await press('Start agent…'))
     await enter()
     await t.until(`document.activeElement?.closest('dialog[open]')`, 'the dialog has the focus')
+    await set('model', '')
     if (shots) {
       // What the pictures show instead of this test's temporary folder.
       const text = first.prompt.replaceAll(dir, '/home/me/plans/trailhead')
@@ -991,6 +1037,7 @@ test('Start agent… on a ready card, its state and its pull request on the card
     await t.until(`document.querySelector('${card('AP-04')} .orca-closed')`, 'closed', 12000)
     await pick('AP-04')
     await t.until(`document.querySelector('#panel .orca-links')?.innerText.includes('its terminal is closed')`, 'said in the panel')
+    await t.until(`[...document.querySelectorAll('#panel button')].some((x) => x.textContent.includes('Start agent…'))`, 'To do again, with Start agent…')
     create = (p) => { const id = made(p); throw hostError('action_failed', `codex could not start; the workspace was created: ${id}`) }
     assert.ok(await press('Start agent…'))
     await enter()

@@ -21,6 +21,21 @@ const fail = (code, message) => Object.assign(new Error(message), { code })
 const COMMON = [['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode'], ['cursor', 'Cursor'], ['copilot', 'GitHub Copilot']].map(([id, name]) => ({ id, name }))
 // On Linux `orca` is often the screen reader: there, only the name that is surely Orca's.
 const CLI = process.platform === 'linux' ? ['orca-ide'] : undefined
+// The agents Orca can start on a chosen model in a new workspace, with the efforts it takes for each: its launch catalog
+// in 1.4.279, which no command lists. OpenCode is not here: Orca takes its model only in a workspace that exists. Orca
+// has the last word, as a model may take fewer efforts. `models` are suggestions: only names that do not go out of date.
+const MODELS = {
+  __proto__: null,
+  claude: { models: ['fable', 'opus', 'sonnet', 'haiku'], efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  codex: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  cursor: { models: ['auto'], efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra-high', 'max'] },
+  grok: { models: [], efforts: ['low', 'medium', 'high', 'xhigh'] },
+  antigravity: { models: [], efforts: ['low', 'medium', 'high'] },
+  pi: { models: [], efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+  omp: { models: [], efforts: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'] },
+  muse: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+  codebuddy: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+}
 
 /** Whether an agent of a card, in this state, is still there: then no other one starts for that card. */
 export const isLive = (state) => !['closed', 'removed', 'failed', 'lost'].includes(state)
@@ -63,6 +78,20 @@ export async function installedAgents() {
     const { agents } = await runCli(await findCli({ cli: (await readConfig())?.cli }, CLI), ['agent', 'installed', '--json'], 5000)
     return agents.length ? agents.map((a) => ({ id: String(a.id), name: String(a.name), default: a.default === true })) : null
   } catch { return null }
+}
+
+/** What workspace.create does, on a chosen model: only Orca's CLI takes one. Each value goes in its own argument, with
+ *  its flag, so none is read as another flag. No time limit: Orca answers after the project's setup, and the CLI gives up
+ *  by itself when Orca is gone. An error without a clear refusal has the code `unavailable`: the agent may be running. */
+async function launchOn(cli, { project, name, agent, model, effort, prompt }) {
+  try {
+    const { launch } = await runCli(cli, ['worktree', 'create', `--repo=id:${project}`, `--name=${name}`, '--no-parent', `--agent=${agent}`, `--model=${model}`,
+      ...(effort ? [`--effort=${effort}`] : []), '--surface=terminal', `--prompt=${prompt}`, '--json'], 0)
+    // It names the worktree in another way than workspace.list: look() finds it by its name.
+    return { workspaceId: null, terminalId: launch?.outcome?.handle }
+  } catch (e) {
+    throw fail(!e.code || e.code === 'agent_session_operation_unknown' ? 'unavailable' : 'action_failed', e.message)
+  }
 }
 
 /** @param {any} orca @param {{ projects: () => Promise<any[]>, withdraw: (board: string, id: string) => Promise<{ at: string | null } | null>, installed?: typeof installedAgents }} deps */
@@ -134,12 +163,12 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
   }
 
   return {
-    /** Each card's agent: { 'MP-04': { state, live, terminal, agent, project, name, error } }. */
+    /** Each card's agent: { 'MP-04': { state, live, terminal, agent, model, project, name, error } }. */
     async state(file) {
       const board = await fs.realpath(file), cards = await load(board), out = {}
       await Promise.all(Object.entries(cards).map(async ([id, link]) => {
         const { state, terminal } = starting.has(lockOf(board, id)) ? { state: 'starting', terminal: null } : await look(board, id, link)
-        out[id] = { state, live: isLive(state), terminal: !!terminal, agent: link.agent, project: link.projectName, name: link.name, error: state === 'failed' ? link.error : null }
+        out[id] = { state, live: isLive(state), terminal: !!terminal, agent: link.agent, model: [link.model, link.effort].filter(Boolean).join(', ') || null, project: link.projectName, name: link.name, error: state === 'failed' ? link.error : null }
       }))
       return out
     },
@@ -148,12 +177,13 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
     async options(file, workspace, input) {
       const id = cardOf(input), board = await fs.realpath(file)
       const now = await readyCard(board, id)
-      const [list, { workspaces }, have, last] = await Promise.all([offered(), call('workspace.list'), installed(), orca.storage.get('agent')])
+      const [list, { workspaces }, have, last, models] = await Promise.all([offered(), call('workspace.list'), installed(), orca.storage.get('agent'), orca.storage.get('models')])
       const choices = have ?? [...COMMON, ...(typeof last === 'string' && !COMMON.some((a) => a.id === last) ? [{ id: last, name: last }] : [])]
       return {
         projects: list.map(({ id, name, path }) => ({ id, name, path })),
         project: preselect(findTask(now, id).desc, list, workspaces.find((w) => w.id === workspace)?.projectId),
-        agents: choices.map(({ id, name }) => ({ id, name })),
+        // With `efforts`, a model can be chosen; `model` and `effort` are the last ones used with that agent.
+        agents: choices.map(({ id, name }) => ({ id, name, ...MODELS[id], ...(MODELS[id] && models?.[id]) })),
         agent: (choices.find((a) => a.id === last) ?? choices.find((a) => a.default) ?? choices[0]).id,
         detected: !!have,
         prompt: defaultPrompt(board, id),
@@ -165,9 +195,15 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
      *  workspace exists but its agent did not start. Throws when nothing was started. */
     async start(file, input) {
       const id = cardOf(input), board = await fs.realpath(file), lock = lockOf(board, id)
-      const { project, agent, prompt } = input
+      const { project, agent, prompt, model = '', effort = '' } = input
       if (typeof agent !== 'string' || !/^[a-z0-9-]{1,64}$/.test(agent)) throw fail('invalid_params', 'Choose an agent')
       if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT) throw fail('invalid_params', `The prompt has 1 to ${MAX_PROMPT} characters`)
+      if (model !== '' || effort !== '') {
+        if (!MODELS[agent]) throw fail('invalid_params', `Orca cannot start ${agent} on a chosen model in a new workspace: leave the model and the effort empty`)
+        if (model === '') throw fail('invalid_params', 'Orca takes an effort only with a model: write the model too, or leave both empty')
+        if (typeof model !== 'string' || !/^[A-Za-z0-9][\w.:/@+[\]-]{0,127}$/.test(model)) throw fail('invalid_params', 'A model is 1 to 128 letters, digits and . : / @ + _ - [ ], starting with a letter or a digit')
+        if (effort !== '' && !MODELS[agent].efforts.includes(effort)) throw fail('invalid_params', `${agent} does not take that effort`)
+      }
       if (starting.has(lock)) throw fail('conflict', `An agent is already starting on ${id}`)
       starting.add(lock) // before anything is waited for: of two clicks, or two tabs, one goes on
       try {
@@ -176,23 +212,26 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         const p = (await offered()).find((x) => x.id === project)
         if (!p) throw fail('action_failed', 'That project is no longer one of the local Git projects in Orca; choose another')
         const now = await readyCard(board, id)
+        const cli = model && await findCli({ cli: (await readConfig())?.cli }, CLI).catch((e) => { throw fail('action_failed', `choosing a model needs Orca's CLI: ${e.message}`) })
         const claimed = await withdraw(board, id)
         if (claimed) throw fail('conflict', `An automation run already claimed ${id} and may be about to start it. If that run is over, move the card to Proposed, approve it again and start the agent`)
         // Saved before Orca is asked, so a restart halfway never leaves an agent the card does not know of.
         const name = `${id.toLowerCase()}-${randomBytes(3).toString('hex')}`
         await change(board, (cards) => {
           for (const other of Object.keys(cards)) if (!findTask(now, other)) delete cards[other]
-          cards[id] = { project: p.id, projectName: p.name, agent, name, at: Date.now(), workspace: null, terminal: null, error: null }
+          cards[id] = { project: p.id, projectName: p.name, agent, model, effort, name, at: Date.now(), workspace: null, terminal: null, error: null }
         })
         const set = (fields) => change(board, (cards) => { if (cards[id]?.name === name) Object.assign(cards[id], fields) })
         // Nothing was started: the card goes back to what it had, maybe the workspace of an earlier try.
         const undo = () => change(board, (cards) => { if (link) cards[id] = link; else delete cards[id] })
         await orca.storage.set('agent', agent)
+        await orca.storage.set('models', { ...(await orca.storage.get('models')), [agent]: { model, effort } })
         await readyCard(board, id).catch(async (e) => { await undo(); throw e })
         post()
         let made
         try {
-          made = await call('workspace.create', { projectId: p.id, hostId: 'local', name, agent, prompt })
+          made = model ? await launchOn(cli, { project: p.id, name, agent, model, effort, prompt })
+            : await call('workspace.create', { projectId: p.id, hostId: 'local', name, agent, prompt })
         } catch (e) {
           orca.log(`${id}: ${agent} did not start: ${e.code ?? 'error'}: ${e.message}`)
           // Orca names the workspace it had made at the end of its message; else it is looked for by its name.
@@ -209,12 +248,12 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
             return { workspace: name, error: e.message }
           }
           await undo()
-          if (/setup script needs a decision/.test(e.message)) throw fail(e.code, 'this project asks each time whether to run its setup script. In Orca\'s settings for the project, choose whether setup runs, then start the agent again; or create the workspace in Orca')
+          if (/setup script needs a decision|^Setup decision required/.test(e.message)) throw fail(e.code, 'this project asks each time whether to run its setup script. In Orca\'s settings for the project, choose whether setup runs, then start the agent again; or create the workspace in Orca')
           throw e
         }
         // If this cannot be saved, look() finds the workspace by its name.
         await set({ workspace: made.workspaceId, terminal: made.terminalId ?? null }).catch((e) => orca.log(`${id}: ${e.message}`))
-        orca.log(`${id}: started ${agent} in workspace ${made.workspaceId}`)
+        orca.log(`${id}: started ${agent} in workspace ${name}`)
         return { workspace: name, error: null }
       } finally {
         starting.delete(lock)

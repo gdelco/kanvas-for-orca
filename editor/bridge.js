@@ -268,7 +268,7 @@
     const { h } = kanvas(), a = agentOf(t), list = requests(t)
     if (!a && !list.length) return null
     return h('div', { class: 'orca-links' },
-      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent} in ${a.project} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
+      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent}${a.model ? ` (${a.model})` : ''} in ${a.project} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
         ['starting', 'removed', 'lost'].includes(a.state) ? null : h('button', { type: 'button', onclick: () => goTo(t) }, a.terminal ? 'Go to terminal' : 'Open workspace')),
       list.map((r) => h('div', {}, h('a', { href: r.href, 'aria-label': r.says }, r.label), h('span', { class: 'grow' }, new URL(r.href).host))))
   }
@@ -287,15 +287,34 @@
     const was = kept.get(id) ?? o
     const project = h('select', { name: 'project', required: true }, h('option', { value: '' }, 'Choose a project'),
       o.projects.map((p) => h('option', { value: p.id, selected: p.id === was.project }, `${p.name} · ${p.path}`)))
+    // Each agent has its own model and effort, so what is written for one never goes to another.
+    const picks = new Map(o.agents.map((a) => [a.id, { model: a.model ?? '', effort: a.effort ?? '' }]))
+    if (kept.has(id)) picks.set(was.agent, { model: was.model, effort: was.effort })
+    const model = h('input', { name: 'model', list: 'orca-models', maxlength: 128, pattern: '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', title: 'Letters, digits and . : / @ + _ - [ ]', placeholder: 'The agent\'s default', autocomplete: 'off', spellcheck: 'false' })
+    const effort = h('select', { name: 'effort' }), models = h('datalist', { id: 'orca-models' })
+    const row = h('div', { class: 'orca-model' }, h('label', { class: 'field' }, 'Model', model, models), h('label', { class: 'field' }, h('span', {}, 'Effort ', h('span', { class: 'hint' }, 'needs a model')), effort))
     const agent = h('select', { name: 'agent', required: true }, o.agents.map((a) => h('option', { value: a.id, selected: a.id === was.agent }, a.name)))
+    const fit = () => { effort.disabled = model.disabled || !model.value.trim(); effort.value = effort.disabled ? '' : picks.get(agent.value).effort }
+    const show = () => {
+      const a = o.agents.find((x) => x.id === agent.value)
+      row.hidden = model.disabled = !a.efforts
+      models.replaceChildren(...(a.models ?? []).map((m) => h('option', { value: m })))
+      effort.replaceChildren(h('option', { value: '' }, 'Default'), ...(a.efforts ?? []).map((e) => h('option', { value: e }, e)))
+      model.value = picks.get(a.id).model
+      fit()
+    }
+    agent.addEventListener('change', show)
+    row.addEventListener('input', (e) => { picks.get(agent.value)[e.target.name] = e.target.value; fit() })
+    show()
     const data = await modal(`Start an agent on ${id}`, [
       h('label', { class: 'field' }, 'Project', project),
       h('label', { class: 'field' }, 'Agent', agent, o.detected ? null : h('span', { class: 'hint' }, 'Orca did not say which agents are installed here; these are common ones.')),
+      row,
       h('label', { class: 'field' }, 'Prompt', h('textarea', { name: 'prompt', required: true, maxlength: 4096, rows: 16, spellcheck: 'false', value: was.prompt })),
       h('p', {}, 'Orca makes a workspace for it (a new branch and worktree) in that project, runs the project\'s setup if it has one, and starts the agent there with this prompt.'),
     ], { ok: 'Start agent' })
     if (!data) return
-    const chosen = Object.fromEntries(['project', 'agent', 'prompt'].map((k) => [k, String(data.get(k) ?? '')]))
+    const chosen = Object.fromEntries(['project', 'agent', 'model', 'effort', 'prompt'].map((k) => [k, String(data.get(k) ?? '')]))
     toast(`Starting an agent on ${id}…`)
     try {
       const r = await ask('agent.start', { task: id, ...chosen }, undefined, 120000)
@@ -331,7 +350,9 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .orca-links > div { display: flex; align-items: center; gap: 8px; }
 .orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
-.orca-links a { color: var(--accent); }` }))
+.orca-links a { color: var(--accent); }
+.orca-model { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; }
+.orca-model[hidden] { display: none; }` }))
 
   // Shown instead of the welcome screen, which offers browser-only ways to open a board. A board that could not be
   // read as the tab opened (Orca starting or reloading the plugin at that moment, for example) is read again: every

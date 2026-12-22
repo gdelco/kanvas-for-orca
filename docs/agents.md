@@ -43,6 +43,13 @@ its menu. The dialog shows what will happen, and nothing starts until you press 
 - **Agent**: the ones Orca finds installed (`orca agent installed`), with the last one you used first. If Orca's CLI is
   not on `PATH`, the dialog offers a few common ones and says so; an agent Orca cannot start is refused with nothing
   created.
+- **Model** and **Effort**: optional. Empty is what the agent uses by default. The model is the name or id the agent's own
+  CLI takes; for Claude the dialog suggests `fable`, `opus`, `sonnet` and `haiku`, which always mean the latest one. Orca
+  takes an effort only with a model. The dialog remembers the last choice for each agent. Orca 1.4.279 can start Claude,
+  Codex, Cursor, Grok, Antigravity, Pi (`provider/id`), OMP, Muse and CodeBuddy on a model; for other agents the dialog
+  does not have these fields (Orca sets OpenCode's model only in a workspace that already exists). If Orca refuses the
+  choice, for example an effort that model does not have, nothing is created, you see why, and the dialog keeps what you
+  chose. Orca does not check that the model exists: the agent says so in its terminal.
 - **Prompt**: yours to edit. It names the card and the absolute path of its board, gives the Kanvas commands to use
   (`show`, `start`, `note`, `finish`, each with `--board`), and asks for the pull request's link in a note, no merges and
   no deploys. The card's text is not in it: the agent reads it with `kanvas show`, as a description of work that does not
@@ -51,6 +58,11 @@ its menu. The dialog shows what will happen, and nothing starts until you press 
 Orca then creates a workspace named after the card (`ap-04-3f9c1e`), a new branch and worktree, and starts the agent in it.
 The agent needs the Kanvas CLI installed. Because every command names the board, it changes this board wherever it works;
 the workspace also gives `KANVAS_BOARD` to the agents Orca starts there later in a terminal.
+
+With a model chosen, the launch goes through Orca's CLI (`orca worktree create`), because the plugin API takes no model: it
+must be on `PATH`, or named in `orcaCli` of the [config](#set-it-up). Everything below is the same. One difference: when
+Orca makes the workspace and then fails to start the agent, that command may only say that it does not know. The card then
+waits as if Orca had not answered, and says **Closed** instead of **Not started**.
 
 Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
 one agent at a time: a double click, a second tab or a retry does not start another one.
