@@ -68,6 +68,9 @@ orca plugin test .              # every test/*.test.mjs
   a launch cut short, a chosen model (the exact `orca worktree create` arguments, with a fake `orca-ide` program, and what
   each of its answers means), a slow project setup, a workspace without its agent, a board copied in two worktrees, closed
   terminals, approvals waiting or claimed, and with `KANVAS_PY` the prompt's own commands from another project.
+- `test/auto.test.mjs`, `test/bots.test.mjs` and `test/answers.test.mjs`: who works on a board, against the stand-in Orca of
+  `test/orca.mjs` (bots, its mail, terminals and workspaces, all fake): an agent for each card you approve; a bot told by a
+  message, claimed once, and the agent it links to a card; what replies, cards sent back and notes do in both.
 - `test/models.test.mjs`: the models and efforts of each agent, with stand-ins of the agents' tools (`test/tools.mjs`)
   that say what the real ones say: each list, no list, garbage, errors, a login, too much output, one that hangs and what
   it started, one question at a time, and what is kept.

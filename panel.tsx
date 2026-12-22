@@ -133,7 +133,7 @@ async function change(settings: Partial<Settings>): Promise<void> {
 /** The value of the option that chooses nothing: Orca takes no empty one, and no project, model or effort is called this. */
 const NONE = '-'
 const some = (v: string) => (v === NONE ? '' : v)
-const WORDS: Record<string, string> = { queued: 'Queued', unsent: 'Not sent', starting: 'Starting', working: 'Working', waiting: 'Waiting for you', blocked: 'Waiting for you', open: 'Open', unknown: 'Unknown', stopped: 'Not started', failed: 'Not started', lost: 'Not started' }
+const WORDS: Record<string, string> = { queued: 'Queued', unsent: 'Not sent', sent: 'Sent', received: 'Received', starting: 'Starting', working: 'Working', waiting: 'Waiting for you', blocked: 'Waiting for you', open: 'Open', unknown: 'Unknown', stopped: 'Not started', failed: 'Not started', lost: 'Not started' }
 
 function AgentPerCard({ settings: s }: { settings: Settings }) {
   const is = read(choices)?.is, agent = s.agent ?? ''
@@ -224,7 +224,7 @@ function WhoWorks() {
             : 'Only what you do in the editor counts, from now on. If you pause, agents already working go on and the rest waits here. If you choose somebody else, agents already working go on too, and the cards that wait stay in To do with nobody.'}</Text>
         </Stack>
       )}
-      {c.cards.length ? <List label="Agents on this board">{c.cards.map((x) => <ListItem key={x.id} title={`${x.id} · ${WORDS[x.state] ?? x.state}`} description={[x.agent, x.why].filter(Boolean).join(': ')} />)}</List> : null}
+      {c.cards.length ? <List label="Agents on this board">{c.cards.map((x) => <ListItem key={x.id} title={`${x.id} · ${WORDS[x.state] ?? x.state}`} description={[x.agent, x.why].filter(Boolean).join(x.state === 'sent' || x.state === 'received' ? ' ' : ': ')} />)}</List> : null}
     </Stack>
   )
 }

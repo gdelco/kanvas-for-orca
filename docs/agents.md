@@ -203,7 +203,7 @@ In the **Kanvas** panel, each board has one setting, **Who works on this board**
   When you reply to it, or send its card back from Review, it goes on.
 
 On a board that your `approvals.json` gives to [an automation](#3-agent-approvals-optional-off-by-default), approvals go only to
-that automation, exactly as before. The panel says so, with the name of its bot. That automation knows nothing but approvals: a
+that automation, exactly as before. The panel says so, with the name of its bot, and the cards show **Sent to** and **Received by** it. That automation knows nothing but approvals: a
 button there lets a bot, the same one or another, get your replies, cards sent back and notes as messages. Nothing changes in
 the automation, its prompt or `approvals.json`.
 
@@ -228,6 +228,12 @@ choose another of its chats in **Chat**. If that chat is closed, the next messag
 - The bot claims the message with `node ~/.kanvas-for-orca/approvals.mjs claim <message> --board <kanvas.json>`, as the message
   says. That works once, and answers which cards are still as you approved them (`ready`), which ones you
   replied to (`replied`), sent back (`sentBack`) or wrote a note on (`noted`), and which to leave (`skipped`, with the reason). The [exit codes](#how-it-works) are those of agent approvals.
+- The card shows who has it, and changes by itself in a few seconds while the board is open: **Sent to** the bot, then **Received
+  by** it once it claims the message, and then the agent that works on it.
+- The bot says which agent that is with `node ~/.kanvas-for-orca/approvals.mjs link <ID> --workspace <workspace> --board
+  <kanvas.json>`, as the message tells it. The workspace is its name, its path or its id in Orca, which must know it (exit code 2 if
+  it does not). The card then shows that agent as one started from the card, working, waiting for you or finished, and a click
+  goes to its terminal. That is all a link does: it starts, closes and types nothing, and it takes no place. A card has one, the last.
 - If the bot is paused or gone, or Orca does not take the message, the card and the **Kanvas** status bar item say so. The
   message is kept, also when Orca restarts, and tried every minute and when you click that item. It arrives once.
 
@@ -298,6 +304,8 @@ them on, change where they go, or add a command. Approvals never run anything el
    - `node <receiver> pending --board <path/to/kanvas.json>` lists the notices waiting (JSON array of ids);
    - `node <receiver> claim <notice> --board <path/to/kanvas.json>` claims one notice once, checks each of its cards
      again, and returns the cards it may work on now (`ready`) and those it must leave (`skipped`, with the reason).
+   - `node <receiver> link <ID> --workspace <workspace> --board <path/to/kanvas.json>` is optional: the card then
+     [shows the agent](#a-bot) that works on it there;
 5. A notice can be claimed once. A second claim (a retry, a duplicate run) gets exit code 3: do nothing.
 
 The receiver is `~/.kanvas-for-orca/approvals.mjs` (or `approvals.mjs` in the folder `KANVAS_FOR_ORCA_HOME` names),
@@ -386,6 +394,7 @@ Set `"paused": true`, remove the board from `boards`, or delete `approvals.json`
 
 - Approvals run exactly one command, `orca automations run --id <uuid> --json`, with no shell and a minimal environment,
   and only for an automation id written in your config.
+- The receiver's `link` runs `orca worktree show --worktree=<workspace> --json`, which only reads, to check that Orca has it.
 - It reads boards only at the paths in your config, and writes only under `~/.kanvas-for-orca/` (the registry, and
   the receiver's copy).
 - It sends nothing over the network and stores no card text outside your project (the registry keeps ids, times and

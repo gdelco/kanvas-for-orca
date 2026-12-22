@@ -560,7 +560,7 @@ export default function activate(orca) {
     const [{ settings, automation, hold }, { auto: _, ...cards }, board] = await Promise.all([approved.now(file), autos.cards(file), readable(file)])
     // What happens now, and what could not start while its card still waits for an agent.
     const todo = new Set(board?.tasks.filter((t) => t.state === 'todo').map((t) => t.id.toUpperCase()))
-    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c) || c.how || ['queued', 'unsent'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
+    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c) || c.how || ['queued', 'unsent', 'sent', 'received'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
     return { board: b.id, title: b.label, detail: b.detail, automation: !!automation, settings, hold, cards: rows.map(([id, { state, agent, why, how, error }]) => ({ id, state, agent, why: why ?? how ?? error ?? null })) }
   })))
   orca.panels.handle('auto.choices', async (input) => {

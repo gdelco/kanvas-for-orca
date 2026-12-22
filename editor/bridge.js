@@ -236,7 +236,7 @@
   /** @type {null | Record<string, any>} */
   let agents = null // until the worker says
   const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started', queued: 'Queued', stopped: 'Not started', unsent: 'Not sent' }
-  const wordOf = (a) => (a.ended ? 'Ended' : WORDS[a.state])
+  const wordOf = (a) => (a.ended ? 'Ended' : a.state === 'sent' ? `Sent to ${a.agent}` : a.state === 'received' ? `Received by ${a.agent}` : WORDS[a.state])
   const agentSays = (/** @type {any} */ a) => ({
     starting: 'is starting: Orca is making its workspace or running the project\'s setup',
     working: 'is working',
@@ -252,6 +252,8 @@
     queued: `${a.bot ? 'is told about this card' : 'starts here by itself'}: ${a.why}`,
     stopped: `${a.bot ? 'was not told about this card' : 'did not start by itself'}: ${a.why}`,
     unsent: `is not told yet: ${a.why}. It is tried every minute`,
+    sent: a.why,
+    received: a.why,
   })[a.state] + (a.how ? `. ${a.how}` : '')
   // One that is gone says nothing on a card that is done.
   const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || a.why || t.state !== 'done') ? a : null }
@@ -275,7 +277,7 @@
   }
 
   const goTo = async (t) => {
-    try { await ask('agent.open', { task: t.id }) } catch (e) { kanvas().toast(`Could not open the agent of ${t.id}: ${e.message}`, 'error') }
+    try { await ask('agent.open', { task: t.id, linked: !!agentOf(t)?.linked }) } catch (e) { kanvas().toast(`Could not open the agent of ${t.id}: ${e.message}`, 'error') }
     showAgents()
   }
   // Inside a card, a click or a press on these is theirs: it neither selects nor drags the card.
@@ -291,7 +293,7 @@
   page.orcaKanvasCard = (t) => {
     const { h } = kanvas(), a = agentOf(t), [pr, ...more] = requests(t)
     return [
-      a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), wordOf(a)) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), wordOf(a)))),
+      a && (a.why ? h('span', { class: `orca-chip orca-${a.state}`, title: `${a.agent} ${agentSays(a)}` }, terminal(), h('span', {}, wordOf(a))) : own(h('button', { type: 'button', class: `orca-chip orca-${a.state}`, tabindex: -1, title: `${a.agent} ${agentSays(a)}`, 'aria-label': `Agent ${a.agent} ${agentSays(a)}. Go to it`, onclick: () => goTo(t) }, terminal(), wordOf(a)))),
       pr && own(h('a', { class: 'orca-chip', tabindex: -1, draggable: 'false', href: pr.href, title: pr.href, 'aria-label': pr.says }, `${pr.label}${more.length ? ` +${more.length}` : ''}`)),
     ]
   }
@@ -302,7 +304,7 @@
     const { h } = kanvas(), a = agentOf(t), list = requests(t)
     if (!a && !list.length) return null
     return h('div', { class: 'orca-links' },
-      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent}${a.model ? ` (${a.model})` : ''}${a.project ? ` in ${a.project}` : ''} ${agentSays(a)}`, a.live || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
+      a && h('div', {}, terminal(), h('span', { class: 'grow' }, `${a.agent}${a.model ? ` (${a.model})` : ''}${a.project ? ` in ${a.project}` : a.linked ? ` in ${a.name}` : ''} ${agentSays(a)}`, a.live || a.linked || a.why || t.state === 'todo' ? null : '. To start another one, move the card back to To do'),
         a.why || ['starting', 'removed', 'lost'].includes(a.state) ? null : h('button', { type: 'button', onclick: () => goTo(t) }, a.terminal ? 'Go to terminal' : 'Open workspace')),
       list.map((r) => h('div', {}, h('a', { href: r.href, 'aria-label': r.says }, r.label), h('span', { class: 'grow' }, new URL(r.href).host))))
   }
@@ -486,22 +488,24 @@
 
   // Read again when the worker says an agent changed and, while one is there, every few seconds: a closed terminal or a
   // removed workspace sends no event. Also until the first answer, which a worker that restarts loses.
+  let looks = 0
   async function showAgents() {
-    const now = await ask('agent.state', {}).catch(() => null)
-    if (!now || JSON.stringify(now) === JSON.stringify(agents)) return
+    const look = ++looks, now = await ask('agent.state', {}).catch(() => null)
+    if (!now || look !== looks || JSON.stringify(now) === JSON.stringify(agents)) return
     agents = now
     if (document.querySelector('.board-title')) kanvas()?.render()
   }
   orca.plugin.on?.('agents', () => { if (workspace) showAgents() })
-  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || agents.auto || Object.values(agents).some((a) => a.live))) showAgents() }, 5000)
+  setInterval(() => { if (workspace && document.visibilityState !== 'hidden' && (!agents || agents.auto || Object.values(agents).some((a) => a.live || a.linked || a.why))) showAgents() }, 5000)
   document.head.append(Object.assign(document.createElement('style'), { textContent: `
 .orca-chip { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; line-height: 16px; white-space: nowrap; text-decoration: none; }
 .card-foot:has(.orca-chip) { gap: 6px; }
 a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-working { border-color: var(--doing); }
 .orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
+.orca-chip > span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 .orca-done { border-color: var(--done); }
-.orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped, .orca-unsent { border-style: dashed; color: var(--muted); }
+.orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped, .orca-unsent, .orca-sent { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .orca-links > div { display: flex; align-items: center; gap: 8px; }
 .orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }

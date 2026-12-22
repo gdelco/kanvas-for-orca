@@ -61,6 +61,10 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     mail: [], receipts: {}, sends: 0, lose: 0, down: null,
     bot(args, of) {
       const ok = (result) => ({ ok: true, result }), no = (code, message) => ({ ok: false, error: { code, message } })
+      if (args[0] === 'worktree') { // show
+        const w = orca.workspaces.find((x) => [`name:${x.name}`, `path:${x.path}`, `id:${x.projectId}::${x.path}`].includes(of('worktree')))
+        return w ? ok({ worktree: { id: `${w.projectId}::${w.path}`, path: w.path } }) : no('selector_not_found', 'No worktree matches')
+      }
       if (args[0] === 'automations') return ok({ automation: { id: of('id'), ...(orca.botOfAutomation ? { bot: { botId: orca.botOfAutomation } } : {}) } })
       if (args[0] === 'orchestration' && !of('to').startsWith('bot:')) return orca.tell(args, of, ok, no)
       if (args[0] === 'bot' && args[1] === 'list') return ok({ bots: orca.bots, unreachable: [] })
@@ -141,7 +145,7 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
       const { terminalId } = await orca.launch({ workspaceId: orca.workspaces.find((w) => `path:${w.path}` === of('worktree')).id, agent: of('agent'), prompt: of('prompt') })
       return s.end(JSON.stringify({ ok: true, result: { outcome: { kind: 'terminal', handle: terminalId } } }))
     }
-    if (args[0] !== 'worktree') {
+    if (args[0] !== 'worktree' || args[1] === 'show') {
       const out = orca.bot(args, of)
       if (args[0] === 'orchestration' && out.ok && orca.lose && orca.lose--) return s.end('')
       return s.end(JSON.stringify(out))

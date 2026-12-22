@@ -51,6 +51,8 @@ export const configFile = () => path.join(homeDir(), 'approvals.json')
 const stateDir = (board) => path.join(homeDir(), 'state', createHash('sha256').update(board).digest('hex').slice(0, 16))
 export const registryOf = (board) => path.join(stateDir(board), 'registry.json')
 export const claimOf = (board, id) => path.join(stateDir(board), 'claimed', id)
+/** Where agents that others started work, as `link` was told: a file for each card, so that two at once lose nothing. */
+const linksDir = (board) => path.join(stateDir(board), 'links')
 export const RECEIVER = fileURLToPath(import.meta.url)
 /** The path to give agents: a copy of this file in the config folder, which stays put across versions of the plugin
  *  (Orca installs each version in a folder of its own). */
@@ -249,6 +251,44 @@ async function claimable(board, reg, n) {
     && !(await exists(claimOf(board, n.id)))
 }
 
+/** `link <ID> --workspace <workspace>`: the one who runs this started an agent on this card in that workspace of Orca. The
+ *  card shows how that agent is, and nothing else comes of it. A card has one, the last. */
+export async function link(board, id, workspace) {
+  const no = (error) => ({ code: 2, ok: false, error })
+  if (!ID_RE.test(String(id)) || !workspace) return { code: 1, ok: false, error: 'usage: link <ID> --workspace <workspace> --board <kanvas.json>' }
+  const real = await fs.realpath(path.resolve(board)).catch(() => null)
+  if (!real || !(await loadRegistry(real))) return no(`nobody works on ${board} from Kanvas for Orca: nothing to link`)
+  const t = findTask(JSON.parse(await fs.readFile(real, 'utf8')), id)
+  if (!t) return no(`no card ${id} on ${real}`)
+  const selector = /^(identity|id|folder|name|branch|path):/.test(workspace) ? workspace : path.isAbsolute(workspace) ? `path:${workspace}` : workspace.includes('::') ? `id:${workspace}` : `name:${workspace}`
+  let found
+  try { found = (await runCli(await findCli({ cli: (await readConfig())?.cli }), ['worktree', 'show', `--worktree=${selector}`, '--json'], 15000)).worktree } catch (e) { return no(`Orca did not find the workspace ${workspace}, so nothing is linked: ${e.message}`) }
+  if (typeof found?.path !== 'string') return no(`Orca did not say where ${workspace} is: nothing is linked`)
+  await fs.mkdir(linksDir(real), { recursive: true })
+  await writeAtomic(path.join(linksDir(real), t.id.toUpperCase()), JSON.stringify({ path: found.path, at: Date.now() }) + '\n')
+  return { code: 0, ok: true, id: t.id, workspace: found.path }
+}
+/** What `link` was told: { 'MP-04': { path, at } }. */
+export async function links(board) {
+  const ids = (await fs.readdir(linksDir(board)).catch(() => [])).filter((x) => ID_RE.test(x))
+  const read = (id) => fs.readFile(path.join(linksDir(board), id), 'utf8').then(JSON.parse).catch(() => null)
+  return Object.fromEntries((await Promise.all(ids.map(async (id) => [id, await read(id)]))).filter(([, l]) => typeof l?.path === 'string'))
+}
+
+/** Who has each card now, of those told by a message or an automation's run: { id, at, claimed, bot }, where `bot` is null for an
+ *  automation. Not once an agent has started the card or written on it, which the card shows by itself, nor when it is done. */
+async function holders(reg, board, now) {
+  const out = []
+  for (const a of new Map((reg?.approvals ?? []).map((x) => [String(x.task).toUpperCase(), x])).values()) {
+    const n = a.status === 'noticed' && sentOf(reg).find((x) => x.id === a.notice), t = findTask(now, a.task), at = Date.parse(n?.sentAt ?? n?.at)
+    if (!n || !['sent', 'consumed'].includes(n.status) || !t || t.state === 'done' || Date.parse(t.started?.at) > at || t.notes?.some((x) => x.by !== 'human' && Date.parse(x.at) > at)) continue
+    const got = await fs.readFile(claimOf(board, n.id), 'utf8').then(JSON.parse).catch((e) => (e.code === 'ENOENT' ? null : {}))
+    if (got?.skipped?.some((x) => x.id === a.task)) continue
+    out.push({ id: t.id.toUpperCase(), at, claimed: !!got, bot: n.bot?.name ?? null })
+  }
+  return out
+}
+
 /** `pending`: the notices of a configured board that the agent may claim now; [] when none. Reads only. */
 export async function pending(entry) {
   const reg = await loadRegistry(entry.board)
@@ -394,11 +434,12 @@ export function approvals(orca, show, auto) {
     /** What the approvals of this board do now, for the panel and the page: the id of its `automation`, who works on it, why
      *  everything waits (`hold`), and in order the cards approved that nobody has yet: { id, unmet, error }, where
      *  `ended` says that it is not tried again; the same with a `kind` for what a person wrote, and `told` once it is sent
-     *  to the card's agent, which has not moved yet. */
+     *  to the card's agent, which has not moved yet. `told`: who has each card (holders). */
     async now(board) {
       const cfg = await readConfig(), automation = cfg?.boards?.find((b) => b.board === board)?.automation ?? null
       const settings = await auto.settings(board), entry = await readerOf(board, cfg)
-      return { automation, settings, hold: entry?.hold ?? null, queue: entry ? await waiting(board) : [] }
+      const reg = await loadRegistry(board), on = reg && JSON.parse(await fs.readFile(board, 'utf8'))
+      return { automation, settings, hold: entry?.hold ?? null, queue: reg && entry ? waiting(reg, on) : [], told: reg ? await holders(reg, board, on) : [] }
     },
     /** Looks at the board soon: its settings changed. */
     wake: (board) => engineFor({ board }).wake(),
@@ -417,10 +458,8 @@ export function approvals(orca, show, auto) {
 }
 
 /** Approvals that wait for an agent or a bot, or could not get one: the last one of each card, while it is To do. */
-async function waiting(board) {
-  const reg = await loadRegistry(board)
-  if (!reg) return []
-  const now = JSON.parse(await fs.readFile(board, 'utf8')), out = new Map()
+function waiting(reg, now) {
+  const out = new Map()
   for (const a of reg.approvals) {
     const id = String(a.task).toUpperCase(), r = readiness(now, id), { kind } = a
     if (!kind) out.delete(id)
@@ -479,7 +518,7 @@ function engine(orca, board, changed, entryOf, readerOf, auto) {
       await saveRegistry(board, reg)
     })
     orca.log(`${items.map((x) => `${x.kind ?? 'approved'} ${x.task}`).join(', ')}; ${entry.by === 'agent' ? 'agents start or go on' : entry.by === 'bot' ? `${entry.bot.name} is told` : 'the configured automation starts'} in ${Math.round(entry.delayMs / 1000)} s if they are still ready`)
-    if (entry.by) auto.changed()
+    auto.changed()
     if (entry.by === 'bot') return mailIn(entry.delayMs)
     delayMs = entry.delayMs
     at(delayMs, true)
@@ -535,6 +574,7 @@ function engine(orca, board, changed, entryOf, readerOf, auto) {
       await saveRegistry(board, reg)
       warnFor(reg)
     }).finally(() => { for (const id of ids) inFlight.delete(id) })
+    auto.changed()
   }
   const warnFor = (reg) => {
     const failed = reg.notices.filter((n) => n.status === 'failed')
@@ -793,11 +833,12 @@ function engine(orca, board, changed, entryOf, readerOf, auto) {
 //   node approvals.mjs status
 //   node approvals.mjs pending --board <path/to/kanvas.json>
 //   node approvals.mjs claim <notice-id> --board <path/to/kanvas.json>
+//   node approvals.mjs link <card> --workspace <its workspace in Orca> --board <path/to/kanvas.json>
 // Exit codes: 0 ok; 1 error; 2 nothing to do (unknown or invalid notice, board not configured, approvals off);
 // 3 the notice was already claimed (a duplicate or a retry: do nothing).
 export async function cli(argv) {
-  const at = argv.indexOf('--board'), board = at >= 0 ? argv[at + 1] : null
-  const [cmd, id] = at < 0 ? argv : argv.filter((_, i) => i !== at && i !== at + 1)
+  const args = [...argv], take = (flag) => { const i = args.indexOf(flag); return i < 0 ? null : args.splice(i, 2)[1] ?? null }
+  const board = take('--board'), workspace = args[0] === 'link' ? take('--workspace') : null, [cmd, id] = args
   const cfg = await readConfig()
   if (cmd === 'status') {
     const boards = cfg && !cfg.error ? cfg.boards : []
@@ -805,7 +846,11 @@ export async function cli(argv) {
     for (const b of boards) rows.push({ board: b.board, automation: b.automation, pending: await pending(b).catch((e) => ({ error: e.message })) })
     return { code: cfg?.error ? 1 : 0, out: { ok: !cfg?.error, config: configFile(), state: !cfg ? 'off (no config)' : cfg.error ? `off (invalid: ${cfg.error})` : cfg.paused ? 'paused' : boards.length ? 'on' : 'off (no boards)', boards: rows } }
   }
-  if (cmd !== 'pending' && cmd !== 'claim') return { code: 1, out: { ok: false, error: 'usage: node approvals.mjs status | pending --board <kanvas.json> | claim <notice-id> --board <kanvas.json>' } }
+  if (cmd === 'link' && board) {
+    const { code, ...out } = await link(board, id, workspace)
+    return { code, out }
+  }
+  if (cmd !== 'pending' && cmd !== 'claim') return { code: 1, out: { ok: false, error: 'usage: node approvals.mjs status | pending --board <kanvas.json> | claim <notice-id> --board <kanvas.json> | link <ID> --workspace <workspace> --board <kanvas.json>' } }
   // A message to a bot was sent because the person chose that bot for the board in the Kanvas panel: no config names it.
   const mine = cmd === 'claim' && board && await fs.realpath(path.resolve(board)).catch(() => null)
   if (mine && (await loadRegistry(mine).catch(() => null))?.messages?.some((m) => m.id === id)) {

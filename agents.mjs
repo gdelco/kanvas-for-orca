@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { findCli, findTask, ID_RE, readConfig, readiness, runCli } from './approvals.mjs'
+import { findCli, findTask, ID_RE, links, readConfig, readiness, runCli } from './approvals.mjs'
 import { EFFORT_RE, MODEL_RE, TOOLS } from './models.mjs'
 
 // Orca's own limit for a prompt.
@@ -212,6 +212,16 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
     return { ...now, workspace: w.id, path: w.path, ...(told?.ok ? { told: !now.terminal || now.ended || now.terminal !== told.terminal ? 'lost' : now.state !== 'done' || since > told.at ? 'heard' : 'waiting' } : {}) }
   }
 
+  /** How the agent is that a bot said it started on a card (`link` in approvals.mjs): the one at work in that workspace, else
+   *  its last. Orca says it, now; null with no such workspace. Only to show it, and to go there. */
+  async function lookThere({ path: there }) {
+    const w = (await call('workspace.list')).workspaces.find((x) => x.path === there && (!x.hostId || x.hostId === 'local'))
+    if (!w) return null
+    watched.add(w.id)
+    const { agents: rows } = await call('agents.list', { workspaceId: w.id }), a = rows.find((x) => x.state !== 'done') ?? rows.at(-1)
+    return { state: a?.state ?? 'closed', terminal: a?.terminalId ?? null, agent: a?.agent ?? 'agent', workspace: w.id, name: w.name }
+  }
+
   const cardOf = (input) => {
     if (typeof input?.task !== 'string' || !ID_RE.test(input.task)) throw fail('invalid_params', 'Expected the id of a card')
     return input.task.toUpperCase()
@@ -245,7 +255,17 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
       const board = await fs.realpath(file), cards = await load(board), out = {}
       await Promise.all(Object.entries(cards).map(async ([id, link]) => {
         const { state, terminal, ended, told } = starting.has(lockOf(board, id)) ? { state: 'starting', terminal: null } : await look(board, id, link)
-        out[id] = { state, ...(ended ? { ended } : {}), ...(told ? { told, late: !!link.told.late } : {}), ...(link.again ? { again: true } : {}), live: isLive(state), terminal: !!terminal, agent: link.agent, model: [link.model, link.effort].filter(Boolean).join(', ') || null, project: link.projectName, name: link.name, error: state === 'failed' ? link.error : null }
+        out[id] = { state, ...(ended ? { ended } : {}), ...(told ? { told, late: !!link.told.late } : {}), ...(link.again ? { again: true } : {}), live: isLive(state), terminal: !!terminal, at: link.at, agent: link.agent, model: [link.model, link.effort].filter(Boolean).join(', ') || null, project: link.projectName, name: link.name, error: state === 'failed' ? link.error : null }
+      }))
+      return out
+    },
+
+    /** The same for the agents that a bot said it started, with `at`, when it said so, and `linked`. */
+    async linked(board) {
+      const out = {}
+      await Promise.all(Object.entries(await links(board)).map(async ([id, l]) => {
+        const c = await lookThere(l).catch(() => null)
+        if (c) out[id] = { state: c.state, live: false, linked: true, at: l.at, terminal: !!c.terminal, agent: c.agent, model: null, project: null, name: c.name, error: null }
       }))
       return out
     },
@@ -397,10 +417,10 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
       }
     },
 
-    /** Goes to the card's agent: its terminal, else its workspace. */
+    /** Goes to the card's agent: its terminal, else its workspace. With `linked`, to the one that a bot started. */
     async open(file, input) {
-      const id = cardOf(input), board = await fs.realpath(file), link = (await load(board))[id]
-      const now = link ? await look(board, id, link) : { state: 'removed' }
+      const id = cardOf(input), board = await fs.realpath(file), link = (await load(board))[id], theirs = input.linked ? (await links(board))[id] : null
+      const now = theirs ? (await lookThere(theirs)) ?? { state: 'removed' } : link ? await look(board, id, link) : { state: 'removed' }
       if (now.terminal) await call('terminal.focus', { terminalId: now.terminal })
       else if (now.workspace) await call('workspace.open', { workspaceId: now.workspace })
       else throw fail('action_failed', now.state === 'starting' ? `The agent of ${id} is still starting` : `The workspace of ${id}'s agent no longer exists`)

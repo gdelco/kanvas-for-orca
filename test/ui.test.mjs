@@ -15,7 +15,7 @@ import * as main from '../worker.mjs'
 import { limited } from './limits.mjs'
 import { fakeTool, LOGIN, script } from './tools.mjs'
 import { limits } from '../models.mjs'
-import { io, registryOf } from '../approvals.mjs'
+import { cli, io, registryOf } from '../approvals.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.dirname(here)
@@ -1434,34 +1434,54 @@ function crewTools(t, state) {
   }
 }
 
-test('A bot on the board: Approve says it is told, and the card says when it is not', { skip, timeout: 60000 }, async () => {
+test('A bot on the board: Approve says it is told, and the card shows who has it by itself: not sent, sent, received, its agent', { skip, timeout: 60000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-')), oldPath = process.env.PATH
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
   writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
   const says = (out) => { for (const name of ['orca', 'orca-ide']) { writeFileSync(path.join(bin, name), `#!/bin/sh\necho '${JSON.stringify(out)}'\n`); chmodSync(path.join(bin, name), 0o755) } }
   says({ ok: false, error: { code: 'bot_paused', message: 'paused' } })
   const b = await browser(), was = { ...io }
+  const theirs = { terminalId: 'term_9', title: null, agent: 'codex', state: 'working', stateStartedAt: 1 }
+  const results = { 'agents.list': () => ({ agents: [{ ...theirs }] }), 'terminal.focus': { focused: true }, 'workspace.list': { truncated: false, workspaces: [{ id: 'ws1', kind: 'folder', name: 'trailhead', path: dir, branch: null, hostId: 'local' }, { id: 'w9', kind: 'worktree', name: 'narrow-screens', path: '/srv/code/narrow-screens', projectId: 'app', branch: 'x', hostId: 'local' }] } }
   let page
   Object.assign(io, { delayMs: 1500, retryMs: 1500 })
   process.env.PATH = `${bin}${path.delimiter}${oldPath}`
   try {
     await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
-    const t = tools(b), state = await openPlugin(b, dir)
+    const t = tools(b), state = await openPlugin(b, dir, { results })
     page = crewTools(t, state)
     await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
     await t.click('#zoom-fit')
+    const board = path.join(dir, 'kanvas.json')
     await state.worker.request('auto.set', { board: 'ws1', who: 'bot', bot: { id: 'b-1', name: 'Marta' } }, { panel: 'boards' })
     await sleep(300)
     await page.approve('AP-03')
     await page.toast('Approved AP-03. Marta is told once AP-02, MP-04 are done.')
     await page.approve('LN-03')
     await page.toast('Approved LN-03. Marta is told')
+    while (state.writes.length < 2) await sleep(20) // agent() takes no lock, as the CLI does: not while the page saves
     agent(dir, (x) => { for (const id of ['MP-04', 'LN-02', 'AP-02']) x.tasks.find((k) => k.id === id).state = 'done' })
     await page.chip('AP-03', 'Not sent')
     assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"] .orca-chip').title`), 'Marta is not told yet: Marta is paused in Orca. It is tried every minute')
     if (shots) await page.shots(b, 'bot-not-sent')
     says({ ok: true, result: { message: { id: 'msg_1', to_handle: 'orca_session_id:c-1' } } })
-    await t.until(`!document.querySelector('.card[data-id="LN-03"] .orca-chip')`, 'sent')
+    await page.chip('LN-03', 'Sent to Marta')
+    await page.chip('AP-03', 'Sent to Marta')
+    // The bot claims it and starts an agent of its own; nobody touches the page.
+    for (const m of JSON.parse(readFileSync(registryOf(board), 'utf8')).messages) assert.equal((await cli(['claim', m.id, '--board', board])).code, 0)
+    await page.chip('LN-03', 'Received by Marta')
+    says({ ok: true, result: { worktree: { path: '/srv/code/narrow-screens' } } })
+    assert.equal((await cli(['link', 'LN-03', '--workspace', 'narrow-screens', '--board', board])).code, 0)
+    await page.chip('LN-03', 'Working')
+    theirs.state = 'waiting'
+    await page.chip('LN-03', 'Waiting')
+    await t.evaluate(`document.querySelector('.card[data-id="LN-03"] .orca-chip').click()`)
+    for (let i = 0; i < 50 && !state.worker.host.callsOf('terminal.focus').length; i++) await sleep(50)
+    assert.deepEqual(state.worker.host.callsOf('terminal.focus'), [{ terminalId: 'term_9' }])
+    await page.open('LN-03')
+    await t.until(`document.querySelector('#panel .orca-links').textContent.includes('codex in narrow-screens is waiting')`, 'the panel says it')
+    if (shots) await page.shots(b, 'bot-live')
+    says({ ok: true, result: { message: { id: 'msg_1', to_handle: 'orca_session_id:c-1' } } })
 
     // What the person writes on a card, with the page's own buttons.
     agent(dir, (x) => { x.tasks.find((k) => k.id === 'AP-04').state = 'review'; Object.assign(x.tasks.find((k) => k.id === 'MP-03'), { state: 'doing', notes: [{ at: '2026-01-01T00:00:00Z', by: 'claude', text: 'Question: which map?' }] }) })

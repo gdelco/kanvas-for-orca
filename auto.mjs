@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { checkAgent } from './agents.mjs'
 import { holdsPlace } from './approvals.mjs'
-import { isBot, isChat, listBots, sendToBot } from './bots.mjs'
+import { botOf, isBot, isChat, listBots, sendToBot } from './bots.mjs'
 
 const KEY = 'auto/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
@@ -25,6 +25,7 @@ export function auto(orca, { started, approved }) {
   const save = (board, next) => orca.storage.set(keyOf(board), { board, settings: next })
   /** @type {Promise<unknown>} */
   let chain = Promise.resolve()
+  const names = new Map()
   /** One change of the settings at a time. */
   const serial = (fn) => { const run = chain.then(fn); chain = run.catch(() => {}); return run }
 
@@ -42,6 +43,16 @@ export function auto(orca, { started, approved }) {
       await serial(async () => { const s = await settings(board); if (s.bot?.id === m.bot.id && s.chat === m.chat && chat !== m.chat) await save(board, { ...s, chat }) })
     },
     noChat: (board) => serial(async () => save(board, { ...(await settings(board)), chat: null })),
+
+    /** The name of the bot of an automation. Asked to Orca once; meanwhile, and with none, "the automation". */
+    botName(automation) {
+      const none = 'the automation'
+      if (automation && !names.has(automation)) {
+        names.set(automation, none)
+        botOf(automation).then((b) => { if (b) { names.set(automation, b.name); changed() } }, () => { names.delete(automation) })
+      }
+      return names.get(automation) ?? none
+    },
 
     /** The bots to choose from. One that has a new name in Orca has it here too. */
     async bots() {
@@ -95,8 +106,16 @@ export function auto(orca, { started, approved }) {
      *  also what the page says when a person does something: `auto`. */
     async cards(file) {
       const board = await fs.realpath(file)
-      const [cards, { settings: s, automation, hold, queue }] = await Promise.all([started.state(board), approved().now(board)])
+      const [cards, { settings: s, automation, hold, queue, told }, linked] = await Promise.all([started.state(board), approved().now(board), started.linked(board)])
       for (const c of Object.values(cards)) if (c.again) c.how = 'It is a new agent: the one before had ended'
+      // Those that work for a bot, and before them, that the bot has the card. One started here is this card's own.
+      for (const [id, c] of Object.entries(linked)) if (!cards[id]?.live) cards[id] = c
+      for (const { id, at, claimed, bot } of told) {
+        const c = cards[id], who = bot ?? await self.botName(automation), say = (what) => (claimed ? `has ${what}` : `was told ${what === 'this card' ? 'about ' : ''}${what} and has not taken it yet`)
+        if (c?.live || (c?.linked && (holdsPlace(c) || c.at > at))) { if (bot && !c.how && c.at < at) c.how = `${who} ${say('what you did here')}`; continue }
+        cards[id] = { state: claimed ? 'received' : 'sent', live: false, terminal: false, agent: who, bot: true, model: null, project: null, name: null, error: null, why: say('this card') }
+      }
+      for (const c of Object.values(cards)) delete c.at
       if (s.who === 'nobody') return cards
       const bot = s.who === 'bot' ? s.bot.name : null
       let free = bot ? Infinity : s.limit - Object.values(cards).filter(holdsPlace).length
@@ -109,7 +128,7 @@ export function auto(orca, { started, approved }) {
         }
         if (c?.live && !kind) continue
         const why = (ended && error) || hold || (unmet ? `it waits for ${unmet.join(', ')}` : error || (free-- > 0 ? 'in a few seconds' : `it waits for a place: ${s.limit} at once`))
-        if (c?.live) { c.how = `${bot} is ${error ? 'not ' : ''}told what you wrote: ${why}`; continue }
+        if (c?.live || (c?.linked && holdsPlace(c))) { c.how = `${bot} is ${error ? 'not ' : ''}told what you wrote: ${why}`; continue }
         cards[id] = { state: ended ? 'stopped' : error ? 'unsent' : 'queued', live: false, terminal: false, agent: bot ?? s.agent, bot: !!bot, model: null, project: null, name: null, error: null, why }
       }
       return { ...cards, auto: { ...(bot ? { bot, automation: !!automation } : { limit: s.limit, free: Math.max(0, free) }), hold } }
