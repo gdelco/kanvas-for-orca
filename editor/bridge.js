@@ -488,14 +488,26 @@
   function showCrew() {
     const { h, icon } = kanvas(), { automation, bot } = agents?.hears ?? {}, name = automation?.replace(/^./, (c) => c.toUpperCase())
     if (!crewButton()) document.querySelector('header.top > .brand')?.after(h('button', { type: 'button', id: 'orca-crew', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => chooseWho() }))
-    const btn = crewButton(), who = automation && bot && bot.name !== automation ? `${name} + ${bot.name}` : bot?.name ?? name ?? 'Nobody', more = automation && !bot && 'approvals only'
+    const btn = crewButton(), two = automation && bot && bot.name !== automation, who = two ? name : bot?.name ?? name ?? 'Nobody', more = two ? `+ ${bot.name}` : automation && !bot && 'approvals only'
     if (!btn) return
     btn.dataset.tip = automation ? `${name} hears what you approve here. ${bot?.name ?? 'Nobody'} hears ${REST}.` : `${bot?.name ?? 'Nobody'} hears what you do here.`
-    btn.setAttribute('aria-label', `Who hears what you do here: ${[who, more].filter(Boolean).join(', ')}`)
+    btn.setAttribute('aria-label', `Who hears what you do here: ${[who, two ? bot.name : more].filter(Boolean).join(', ')}`)
     btn.classList.toggle('orca-nobody', who === 'Nobody')
-    btn.classList.toggle('orca-long', who.length > 12 || !!more)
-    btn.replaceChildren(robot(), h('span', { class: 'orca-what' }, who, more && h('small', {}, h('i', {}, ' · '), more)), icon('chevron'))
+    btn.replaceChildren(robot(), h('span', { class: 'orca-what' }, who, more && h(two ? 'span' : 'small', {}, h('i', {}, two ? ' ' : ' · '), more)), icon('chevron'))
+    fitHeader()
   }
+
+  // The name of who hears and the board's title are the last to be cut, whatever the font, the names or the width:
+  // the counters give up their labels first, then the other buttons, then the search box closes to its icon, and at last
+  // the counters and filters fold into the page's own Filters menu. A very long title is cut as ever.
+  function fitHeader() {
+    const top = document.querySelector('header.top'), steps = ['orca-fit1', 'orca-fit2', 'orca-fit3', 'orca-fit4']
+    const cut = (/** @type {string} */ part, most = Infinity) => { const x = top?.querySelector(part); return !!x && x.scrollWidth > x.clientWidth && x.clientWidth < most }
+    top?.classList.remove(...steps)
+    for (const step of steps) if (cut('.orca-what') || cut('.board-title .t', 240)) top?.classList.add(step)
+  }
+  addEventListener('resize', fitHeader)
+  document.addEventListener('DOMContentLoaded', () => new MutationObserver(fitHeader).observe(/** @type {Element} */ (document.querySelector('header.top')), { childList: true, subtree: true, attributeFilter: ['hidden'] }))
 
   // Nobody, or one of the person's bots. Only their own press on one of them changes it.
   async function chooseWho() {
@@ -535,7 +547,8 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
 .orca-chip > span { max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
 .orca-yours { flex: none; color: var(--text); }
-#orca-crew { flex: 0 9 auto; min-width: 0; max-width: 260px; height: 30px; gap: 5px; padding: 0 7px; }
+header.top > .brand { flex-shrink: 50; min-width: 90px; }
+#orca-crew { flex: 0 1 auto; min-width: 0; max-width: 340px; height: 30px; gap: 5px; padding: 0 7px; }
 #orca-crew .orca-what { text-align: left; }
 #orca-crew i { font-style: normal; }
 #orca-crew small { font-size: inherit; color: var(--muted); }
@@ -543,9 +556,15 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 #orca-crew .icon svg { width: 15px; height: 15px; }
 #orca-crew .icon:last-child svg { width: 12px; height: 12px; }
 @media (max-width: 1150px), (pointer: coarse) and (max-device-width: 480px), (pointer: coarse) and (max-device-height: 480px) { #orca-crew { order: 1; } }
-@media (max-width: 1590px) { header.top:has(.orca-long) :is(.seg, #display) .lbl { display: none; } }
+@media (min-width: 1151px) {
+  .orca-fit1 .schip .lbl, .orca-fit2 :is(.seg, #display, #new-task) .lbl, .orca-fit3 .search:not(:focus-within) kbd { display: none; }
+  .orca-fit3 .search input:placeholder-shown:not(:focus) { width: 30px; padding: 0; color: transparent; cursor: pointer; }
+  .orca-fit3 .search input:placeholder-shown:not(:focus)::placeholder { color: transparent; }
+  .orca-fit4 :is(#chips, #group-filter, #hide-done) { display: none; }
+  .orca-fit4 #filter { display: inline-flex; }
+}
 @media (max-width: 640px), (pointer: coarse) { #orca-crew { height: 40px; padding: 0 4px; } }
-@media (max-width: 640px) { .brand { flex-basis: auto; } #orca-crew small { display: block; font-size: 11px; line-height: 1.2; } #orca-crew i { display: none; } }
+@media (max-width: 640px) { .brand { flex-basis: auto; } #orca-crew .orca-what > * { display: block; font-size: 11px; line-height: 1.2; } #orca-crew i { display: none; } }
 .toast .msg:has(.link) { -webkit-line-clamp: 4; }
 .orca-bots { display: flex; flex-direction: column; }
 .orca-done { border-color: var(--done); }

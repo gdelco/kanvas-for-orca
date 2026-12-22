@@ -1600,6 +1600,7 @@ esac
     // Nobody, said by the person: the notes after that say nothing.
     await t.evaluate(`document.querySelector('#panel .p-back').click()`)
     await quiet()
+    await sleep(400) // the page takes a press this soon after its menu closed as the one that closed it
     await t.click('#orca-crew')
     assert.deepEqual(await choices(), ['Nobody', '* Marta', 'Otis paused'])
     if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
@@ -1639,6 +1640,55 @@ esac
     rmSync(config, { force: true })
     await b.close()
     for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
+test('The header never cuts the name of who hears: the counters give up their labels first, then the search box closes', { skip, timeout: 60000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  agent(dir, (x) => { x.title = 'trailhead-field-notes' })
+  const b = await browser()
+  try {
+    const t = tools(b), state = await openPlugin(b, dir)
+    const size = (width) => b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+    await t.until(`document.querySelector('#sync .label').textContent === 'Live' && document.querySelector('#orca-crew')`, 'the header')
+    // Orca's font is some 15% wider than the one here.
+    await t.evaluate(`document.head.append(Object.assign(document.createElement('style'), { textContent: 'header.top * { letter-spacing: .075em }' })), 0`)
+    // Who hears, as the worker would answer; the rest of the page is the real one.
+    await t.evaluate(`{ const real = orca.plugin.request; orca.plugin.request = (name, ...more) => name === 'agent.state' ? Promise.resolve({ hears: window.__hears }) : real(name, ...more) }`)
+    const seen = () => t.evaluate(`(() => {
+      const cut = (x) => x.scrollWidth > x.clientWidth, top = document.querySelector('header.top'), shown = (s) => [...top.querySelectorAll(s)].some((x) => x.getClientRects().length)
+      return { name: cut(top.querySelector('.orca-what')), title: cut(top.querySelector('.board-title .t')), page: top.scrollWidth > top.clientWidth, labels: shown('.schip .lbl'), search: (top.querySelector('.search input').offsetWidth > 100) }
+    })()`)
+    const bot = (name) => ({ id: name, name })
+    for (const [what, text, hears] of [['nobody', 'Nobody', { bot: null }], ['bot', 'Orchestrator', { bot: bot('Orchestrator') }], ['long-bot', 'Release Managers', { bot: bot('Release Managers') }],
+      ['approvals-only', 'Orchestrator · approvals only', { bot: null, automation: 'Orchestrator' }], ['two', 'Orchestrator + Release Managers', { bot: bot('Release Managers'), automation: 'Orchestrator' }]]) {
+      await size(1500)
+      await t.evaluate(`window.__hears = ${JSON.stringify(hears)}; window.__orcaPost('agents', {})`)
+      await t.until(`document.querySelector('#orca-crew .orca-what').textContent === ${JSON.stringify(text)}`, text)
+      for (const width of [2400, 1678, 1500, 1200, 1100, 560]) for (const theme of ['light', 'dark']) {
+        await size(width)
+        await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+        await t.until(`innerWidth === ${width}`, 'the width')
+        await sleep(50)
+        const now = await seen(), at = `${what} at ${width}, ${theme}: ${JSON.stringify(now)}`
+        assert.deepEqual([now.name, now.page], [false, false], at)
+        if (width > 560) assert.equal(now.title, false, at)
+        if (width > 1150 && now.labels) assert.equal(now.search, true, `the labels go first: ${at}`)
+        if (width === 2400) assert.equal(now.labels, true, at)
+        if (width !== 2400 && width !== 1100) await t.shot(`fit-${what}-${theme}-${width}`)
+      }
+    }
+    // The closed search box opens to be written in, and stays open while it filters.
+    await size(1200)
+    await t.until(`innerWidth === 1200 && document.querySelector('.search input').offsetWidth === 30`, 'the search box closed')
+    await t.click('#search')
+    assert.deepEqual([(await seen()).search, (await seen()).name], [true, false])
+    assert.deepEqual([state.problems, state.refused], [[], []])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
