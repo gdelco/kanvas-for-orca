@@ -2,7 +2,7 @@
 // before any board or launcher exists), who hears of each board, and whether agent approvals are on. No build step: Orca
 // compiles it.
 import {
-  atom, Badge, Button, Code, EmptyState, Field, Heading, IconButton, Input, List, ListItem, plugin, read, Row, Select, Separator,
+  atom, Badge, Box, Button, Code, Collapsible, EmptyState, Field, Heading, IconButton, Input, List, ListItem, plugin, read, Row, Select, Separator,
   set, Stack, Text, type PanelContext,
 } from 'orca'
 
@@ -12,7 +12,7 @@ type Approvals = { state: 'off' | 'on' | 'paused' | 'invalid'; config: string; e
 /** Who hears of a board (bots.mjs): one of the person's bots, or nobody; and the bot of the automation that gets its approvals. */
 type Bot = { id: string; name: string; paused?: boolean }
 type Hears = { board: string; title: string; detail: string; bot: Bot | null; chat: string | null; automation: string | null }
-/** The chats of its bot, the one that hears (null: a new one), and of what board, bot and chat this is the answer. */
+/** The chats of its bot, the one that hears (null: a new one), and of what board and bot this is the answer. */
 type Chats = { chats: { id: string; title: string }[]; chat: string | null; closed: boolean; of: string }
 
 const boards = atom<Board[] | null>(null)
@@ -27,6 +27,11 @@ const hearsBoard = atom('')
 const bots = atom<Bot[] | null>(null)
 const botsProblem = atom<string | null>(null)
 const chats = atom<Chats | null>(null)
+/** The board, bot and chat that the chats were last asked for. */
+const asked = atom('')
+/** The long list that is open, by its label, and what is searched in it. */
+const opened = atom<string | null>(null)
+const query = atom('')
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e))
 
@@ -42,7 +47,7 @@ async function refresh(): Promise<void> {
     set(status, approvals)
     if (!free.some((d) => d.workspace === read(dest))) set(dest, free[0]?.workspace ?? '')
     set(problem, null)
-    set(chats, null)
+    set(asked, '')
     await Promise.all([heard(), askBots()])
   } catch (e) {
     set(problem, message(e))
@@ -78,13 +83,20 @@ async function heard(): Promise<void> {
 }
 
 const shown = () => read(hears).find((x) => x.board === read(hearsBoard)) ?? read(hears)[0]
-const chatsOf = (c: Hears) => `${c.board} ${c.bot?.id} ${c.chat}`
+const whose = (c: Hears) => `${c.board} ${c.bot?.id}`
 
-/** Asked to Orca only for another board, bot or chat, or with Refresh. */
+/** Asked to Orca only for another board, bot or chat, or with Refresh. Until it answers, those of the same bot stay in sight. */
 async function askChats(): Promise<void> {
-  const c = shown()
-  if (!c?.bot || read(chats)?.of === chatsOf(c)) return
-  try { set(chats, { ...((await plugin.request('bots.chats', { board: c.board })) as unknown as Omit<Chats, 'of'>), of: chatsOf(c) }) } catch (e) { set(botsProblem, `Orca did not list the chats of ${c.bot.name}: ${message(e)}`) }
+  const c = shown(), key = c?.bot ? `${whose(c)} ${c.chat}` : ''
+  if (!c?.bot || read(asked) === key) return
+  set(asked, key)
+  try {
+    const its = (await plugin.request('bots.chats', { board: c.board })) as unknown as Omit<Chats, 'of'>
+    if (read(asked) === key) set(chats, { ...its, of: whose(c) })
+  } catch (e) {
+    if (read(asked) === key) set(asked, '')
+    set(botsProblem, `Orca did not list the chats of ${c.bot.name}: ${message(e)}`)
+  }
 }
 
 async function askBots(): Promise<void> {
@@ -100,18 +112,38 @@ async function choose(board: string, bot: Bot | null, chat?: string | null): Pro
 /** The value of the option that chooses nobody, or a new chat: Orca takes no empty one, and no bot or chat has this id. */
 const NOBODY = '-'
 
+type Option = { value: string; label: string }
+const chatOptions = (its: Chats, home: boolean): Option[] => its.chats.filter((x) => (x.id === 'home') === home).map((x) => ({ value: x.id, label: x.title }))
+const plain = (x: string) => x.normalize('NFD').replace(/\p{M}/gu, '').trim().toLowerCase()
+
+/** One of a list: Orca's Select while it is short. A long one, which Orca's Select opens over the whole window, opens here:
+ *  a box that searches it, its options in a place of their own that scrolls and, under it, those that are `always` there. */
+function Pick({ label, what, value, always = [], options, onChange }: { label: string; what: string; value: string; always?: Option[]; options: Option[]; onChange: (value: string) => void }) {
+  const all = [...always, ...options], text = plain(read(query)), found = options.filter((x) => plain(x.label).includes(text))
+  const pick = (v: string) => { set(opened, null); onChange(v) }
+  if (all.length < 9) return <Select label={label} value={value} options={all} onChange={pick} />
+  const list = (some: Option[]) => <List label={label}>{some.map((x) => <ListItem key={x.value} current={x.value === value} onPress={() => pick(x.value)}><Text>{x.label}</Text></ListItem>)}</List>
+  return (
+    <Collapsible title={label} description={all.find((x) => x.value === value)?.label} open={read(opened) === label} onChange={(open) => { set(query, ''); set(opened, open ? label : null) }}>
+      <Input type="search" label={`Search ${what}`} labelHidden placeholder={`Search ${what}`} value={read(query)} onChange={(v) => set(query, v)} onSubmit={() => { if (text && found[0]) pick(found[0].value) }} />
+      <Box height={260} scroll="y" border radius="md" padding="xs">{found.length ? list(found) : <Text muted size="xs">{`No ${what} match`}</Text>}</Box>
+      {always.length ? list(always) : null}
+    </Collapsible>
+  )
+}
+
 function WhoHears() {
   const all = read(hears), c = shown()
   if (!c) return null
-  const list = read(bots) ?? [], { bot, automation } = c, gone = bot && !list.some((b) => b.id === bot.id), its = read(chats)?.of === chatsOf(c) ? read(chats) : null
+  const list = read(bots) ?? [], { bot, automation } = c, gone = bot && !list.some((b) => b.id === bot.id), its = read(chats)?.of === whose(c) ? read(chats) : null
   return (
     <Stack gap="sm">
       <Text weight="medium">Who hears what you do on a board</Text>
-      {all.length > 1 ? <Select label="Board" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => { set(hearsBoard, v); void askChats() }} /> : null}
+      {all.length > 1 ? <Pick label="Board" what="boards" value={c.board} options={all.map((x) => ({ value: x.board, label: `${x.title} · ${x.detail}` }))} onChange={(v) => { set(hearsBoard, v); void askChats() }} /> : null}
       {automation ? <Text muted size="xs">{`${automation.replace(/^./, (x) => x.toUpperCase())} hears what you approve on this board, through an Orca automation. It does not hear the rest: your notes, your replies and the cards you send back.`}</Text> : null}
-      <Select label={automation ? 'Who hears the rest' : 'Who hears it'} value={bot?.id ?? NOBODY} options={[{ value: NOBODY, label: 'Nobody' }, ...(gone ? [{ value: bot.id, label: bot.name }] : []), ...list.map((b) => ({ value: b.id, label: b.paused ? `${b.name} (paused)` : b.name }))]}
+      <Pick label={automation ? 'Who hears the rest' : 'Who hears it'} what="bots" value={bot?.id ?? NOBODY} always={[{ value: NOBODY, label: 'Nobody' }]} options={[...(gone ? [{ value: bot.id, label: bot.name }] : []), ...list.map((b) => ({ value: b.id, label: b.paused ? `${b.name} (paused)` : b.name }))]}
         onChange={(v) => choose(c.board, list.find((b) => b.id === v) ?? null)} />
-      {bot && its ? <Select label={automation ? 'Chat for the rest' : 'Chat'} value={its.chat ?? NOBODY} options={[{ value: NOBODY, label: 'A new chat for this board' }, ...its.chats.map((x) => ({ value: x.id, label: x.title }))]} onChange={(v) => choose(c.board, bot, v === NOBODY ? null : v)} /> : null}
+      {bot && its ? <Pick label={automation ? 'Chat for the rest' : 'Chat'} what="chats" value={(its.chats.some((x) => x.id === c.chat) ? c.chat : c.chat && its.chat) ?? NOBODY} always={[{ value: NOBODY, label: 'A new chat for this board' }, ...chatOptions(its, true)]} options={chatOptions(its, false)} onChange={(v) => choose(c.board, bot, v === NOBODY ? null : v)} /> : null}
       {bot && its?.closed ? <Text muted size="xs">The chat it had was closed. The next message starts a new one.</Text> : null}
       {read(botsProblem) ? <Text tone="danger" size="xs">{read(botsProblem)}</Text> : read(bots)?.length === 0 ? <Text muted size="xs">You have no bots in Orca yet. Make one there, then press Refresh.</Text> : null}
       <Text muted size="xs">{automation ? 'A bot gets it as messages. The automation stays as it is, with its own chat.' : 'A bot is told what you approve, reply, send back and write in the editor. It decides, and starts its own agents.'}</Text>
@@ -128,7 +160,7 @@ function NewBoard() {
   const ready = !!chosen && (!!chosen.existing || read(title).trim().length > 0)
   return (
     <Stack gap="sm">
-      <Select label="Folder" value={read(dest)} options={free.map((d) => ({ value: d.workspace, label: `${d.label} · ${d.path}` }))} onChange={(v) => set(dest, v)} />
+      <Pick label="Folder" what="folders" value={read(dest)} options={free.map((d) => ({ value: d.workspace, label: `${d.label} · ${d.path}` }))} onChange={(v) => set(dest, v)} />
       {chosen?.existing ? null : (
         <Input label="Board name" value={read(title)} placeholder="For example: Website relaunch" maxLength={80} onChange={(v) => set(title, v)} onSubmit={() => (ready ? create() : undefined)} />
       )}

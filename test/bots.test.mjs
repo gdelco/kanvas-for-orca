@@ -464,7 +464,7 @@ on('the Kanvas panel: who hears of a board, from a list; what an automation hear
   assert.deepEqual(await hears(), BOT)
   // Its chat, only where there is a bot.
   await see(() => options('Chat'))
-  assert.deepEqual([options('Chat'), list('Chat').props.value], [['A new chat for this board', 'Releases', 'Home', 'A long one'], '-'])
+  assert.deepEqual([options('Chat'), list('Chat').props.value], [['A new chat for this board', 'Home', 'Releases', 'A long one'], '-'])
   await p.select({ type: 'Select', label: 'Chat' }, 'home')
   await see(() => list('Chat')?.props.value === 'home')
   await p.select({ type: 'Select', label: 'Chat' }, 'c-now')

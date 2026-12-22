@@ -73,7 +73,8 @@ orca plugin test .              # every test/*.test.mjs
 - `test/models.test.mjs`: the models and efforts of each agent, with stand-ins of the agents' tools (`test/tools.mjs`)
   that say what the real ones say: each list, no list, garbage, errors, a login, too much output, one that hangs and what
   it started, one question at a time, and what is kept.
-- `test/panel.test.mjs`: the panel on a first run with no board, making the first one.
+- `test/panel.test.mjs`: the panel on a first run with no board, making the first one; and its long lists: searched, chosen from, and left
+  as they are when the panel looks again.
 - `test/ui.test.mjs`: the real page in headless Chromium under the editor frame's Content Security Policy, with the
   worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
   approvals, the board menu, switching boards, New board, a hidden tab of a copied board that waits to be shown, a tab
