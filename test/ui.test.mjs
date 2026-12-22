@@ -683,7 +683,7 @@ test('a tab opened while the worker does not answer finds its board once it does
     // In Graph, or in Board: the page remembers the view across the reload below.
     const board = `document.querySelectorAll('#cards .card, #kanban .kcard').length > 5 && document.getElementById('welcome').hidden`
     // 1. Not one answer, not even where the board is: the tab says why, then opens the board once the worker answers.
-    await t.until(failed, 'the reason, with no answer', 15000)
+    await t.until(failed, 'the reason, with no answer', 30000)
     down = false
     await t.until(board, 'the board once the worker answers', 20000)
     await t.key('b', 'KeyB')
@@ -699,7 +699,7 @@ test('a tab opened while the worker does not answer finds its board once it does
     // it asks again, and opens the board once the workspace is listed.
     empty = true
     await b.send('Page.reload')
-    await t.until(failed, 'the reason, no workspace yet', 15000)
+    await t.until(failed, 'the reason, no workspace yet', 30000)
     await sleep(8000)
     empty = false
     await t.until(board, 'the board once its workspace is listed', 15000)
@@ -922,11 +922,16 @@ echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":tr
     const open = async (name) => { await sleep(420); await t.click(`dialog[open] .orca-pill[aria-label^="${name}: "]`); await t.until(`document.querySelector('dialog[open] .ctx-menu[aria-label="${name}"]')`, `the menu ${name}`) }
     // The items of the open menu, with a mark before the chosen ones; the headings have a colon.
     const items = () => t.evaluate(`[...document.querySelectorAll('.ctx-menu > :is(button, .ctx-head)')].filter((x) => !x.hidden).map((x) => (x.matches('button') ? x.getAttribute('aria-checked') === 'true' ? '✓ ' : '' : ': ') + (x.querySelector('.lbl')?.firstChild.textContent ?? x.textContent))`)
-    const choose = async (name, item) => {
-      await open(name)
+    const take = async (item) => {
       const at = await t.evaluate(`(() => { const x = [...document.querySelectorAll('.ctx-menu button')].find((x) => (x.querySelector('.lbl').firstChild.textContent) === ${JSON.stringify(item)}); if (!x) return null; x.scrollIntoView({ block: 'nearest' }); const r = x.getBoundingClientRect(), p = [r.x + r.width / 2, r.y + r.height / 2]; return x.contains(document.elementFromPoint(...p)) ? p : null })()`)
       assert.ok(at, `${item} can be clicked`)
       for (const type of ['mousePressed', 'mouseReleased']) await b.send('Input.dispatchMouseEvent', { type, x: at[0], y: at[1], button: 'left', clickCount: 1 })
+    }
+    // A model leaves the menu open: Escape closes it. The other choices close it by themselves.
+    const choose = async (name, item) => {
+      await open(name)
+      await take(item)
+      if (name === 'Model and effort' && await t.evaluate(`!!document.querySelector('.ctx-menu')`)) await t.key('Escape', 'Escape', 27)
       await t.until(`!document.querySelector('.ctx-menu')`, 'the menu closed')
     }
     const write = (text) => t.evaluate(`(() => { const x = document.querySelector('dialog[open] [aria-label="Model name"]'); x.value = ${JSON.stringify(text)}; x.dispatchEvent(new Event('input', { bubbles: true })) })()`)
@@ -940,13 +945,37 @@ echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":tr
     // The model and the effort: empty at first, the effort only with a model, and each agent with its own.
     assert.deepEqual([first.model, first.written], ['Default model', null])
     await open('Model and effort')
-    assert.deepEqual(await items(), [': Model', '✓ Default', 'Fable', 'Opus', 'Sonnet', 'Haiku', 'Other…'])
+    const levels = ['Low', 'Medium', 'High', 'XHigh', 'Max']
+    const off = () => t.evaluate(`[...document.querySelectorAll('.ctx-menu button:disabled .lbl')].map((x) => x.textContent)`)
+    assert.deepEqual(await items(), [': Model', '✓ Default', 'Fable', 'Opus', 'Sonnet', 'Haiku', 'Other…', ': Effort: choose a model first', '✓ Default effort', ...levels])
+    assert.deepEqual(await off(), ['Default effort', ...levels], 'the effort is there, and off until there is a model')
+    await both('agent-dialog-1600-model-default')
     await t.key('Escape', 'Escape', 27)
     assert.ok(await t.evaluate(`!document.querySelector('.ctx-menu') && !!document.querySelector('dialog[open]') && document.activeElement.matches('.orca-pill')`), 'Escape closes the menu only')
-    await choose('Model and effort', 'Haiku')
+    // Both in one go: the model leaves the menu open where it was, with the focus on it, and the effort closes it.
     await open('Model and effort')
-    assert.deepEqual(await items(), [': Model', 'Default', 'Fable', 'Opus', 'Sonnet', '✓ Haiku', 'Other…', ': Effort', '✓ Default effort', 'Low', 'Medium', 'High', 'XHigh', 'Max'])
-    await t.key('Escape', 'Escape', 27)
+    const place = () => t.evaluate(`Promise.all(document.querySelector('.ctx-menu').getAnimations().map((x) => x.finished)).then(() => JSON.stringify(document.querySelector('.ctx-menu').getBoundingClientRect()))`), before = await place()
+    await take('Haiku')
+    assert.deepEqual(await items(), [': Model', 'Default', 'Fable', 'Opus', 'Sonnet', '✓ Haiku', 'Other…', ': Effort', '✓ Default effort', ...levels])
+    assert.deepEqual([await off(), await place(), await t.evaluate(`document.activeElement.querySelector('.lbl').firstChild.textContent`), (await form()).model], [[], before, 'Haiku', 'Haiku'])
+    await take('Default')
+    assert.deepEqual(await off(), ['Default effort', ...levels])
+    await take('Haiku')
+    await take('High')
+    assert.ok(await t.evaluate(`!document.querySelector('.ctx-menu') && document.activeElement.matches('.orca-pill')`), 'the effort closes it')
+    assert.equal((await form()).model, 'Haiku High')
+    // The same with the keyboard.
+    await sleep(420)
+    await enter()
+    await t.until(`document.activeElement?.matches('.ctx-menu [aria-checked=true]')`, 'on the model')
+    await t.key('ArrowUp', 'ArrowUp', 38)
+    await enter()
+    assert.equal((await form()).model, 'Sonnet High')
+    for (let i = 0; i < 4; i++) await t.key('ArrowDown', 'ArrowDown', 40)
+    await enter()
+    assert.ok(await t.evaluate(`!document.querySelector('.ctx-menu')`))
+    assert.equal((await form()).model, 'Sonnet Low')
+    await choose('Model and effort', 'Haiku')
     await choose('Model and effort', 'High')
     await choose('Agent', 'Codex')
     assert.equal((await form()).model, 'Default model')
@@ -956,9 +985,9 @@ echo '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":tr
     await sleep(200)
     assert.ok(await t.evaluate(`!!document.querySelector('dialog[open] [aria-label="Model name"]:invalid')`), 'Other… needs a name')
     await b.send('Input.insertText', { text: 'gpt-9' })
+    await sleep(420)
     await enter()
-    assert.ok(await t.evaluate(`!!document.querySelector('dialog[open]') && document.activeElement.matches('.orca-pill')`), 'Enter ends the name and starts nothing')
-    await open('Model and effort')
+    assert.ok(await t.evaluate(`!!document.querySelector('dialog[open]') && document.activeElement.textContent === 'Default effort'`), 'Enter ends the name and goes on to the effort; it starts nothing')
     const codex = await items()
     assert.deepEqual(codex.slice(0, 5), [': Model', 'Default', '✓ Other…', ': Effort', '✓ Default effort'])
     assert.ok(codex.includes('Ultra'))

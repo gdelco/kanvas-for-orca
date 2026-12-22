@@ -2,6 +2,7 @@
 // agent each card has. Nothing here starts by itself: only the dialog's confirmation calls start(). Which agent a
 // card has belongs to this computer, so it lives in the plugin's own storage, one key per board, never in kanvas.json;
 // how that agent is doing is always asked to Orca, never remembered.
+import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
@@ -14,6 +15,8 @@ export const MAX_PROMPT = 4096
 const GRACE_MS = 5 * 60000
 // Errors that do not say whether Orca goes on with the launch, even when they name the workspace.
 const UNSURE = ['timeout', 'unavailable', 'cancelled']
+// What Orca's CLI answers when it cannot tell how a launch ended.
+const UNKNOWN = 'agent_session_operation_unknown'
 const KEY = 'agents/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
 const fail = (code, message) => Object.assign(new Error(message), { code })
@@ -23,10 +26,11 @@ const COMMON = [['claude', 'Claude'], ['codex', 'Codex'], ['opencode', 'OpenCode
 const CLI = process.platform === 'linux' ? ['orca-ide'] : undefined
 // The agents Orca can start on a chosen model in a new workspace, with the efforts it takes for each: its launch catalog
 // in 1.4.279, which no command lists. OpenCode is not here: Orca takes its model only in a workspace that exists. Orca
-// has the last word, as a model may take fewer efforts. `models` are suggestions: only names that do not go out of date.
+// has the last word, as a model may take fewer efforts. `models` are suggestions: only names that do not go out of date
+// (`latest`: each one is always the newest version).
 const MODELS = {
   __proto__: null,
-  claude: { models: ['fable', 'opus', 'sonnet', 'haiku'], efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+  claude: { models: ['fable', 'opus', 'sonnet', 'haiku'], latest: true, efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
   codex: { models: [], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
   cursor: { models: ['auto'], efforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra-high', 'max'] },
   grok: { models: [], efforts: ['low', 'medium', 'high', 'xhigh'] },
@@ -39,6 +43,9 @@ const MODELS = {
 
 /** Whether an agent of a card, in this state, is still there: then no other one starts for that card. */
 export const isLive = (state) => !['closed', 'removed', 'failed', 'lost'].includes(state)
+
+/** The workspace of a launch. Its name has a random part; one Orca left half made may have it only in its folder or branch. */
+const isOf = (w, { project, name }) => w.projectId === project && [w.name, w.path, w.branch].some((x) => x?.includes(name))
 
 /** Orca names a Git worktree by its identity in lists, and by project and path in hooks. */
 const isWorkspace = (w, id) => w.id === id || `${w.projectId}::${w.path}` === id
@@ -74,17 +81,38 @@ export async function installedAgents() {
   } catch { return null }
 }
 
+/** The branch a new one can start from in a project where Orca knows none: the one its main checkout is on. Orca looks for
+ *  the refs in KNOWN, or the base set in the project's settings, and else makes nothing. `null` when Orca finds its own.
+ *  @returns {Promise<string | null>} */
+async function baseOf(project, cli) {
+  const KNOWN = ['refs/remotes/origin/HEAD', 'refs/remotes/origin/main', 'refs/remotes/origin/master', 'refs/heads/main', 'refs/heads/master']
+  const refs = await new Promise((resolve) => execFile('git', ['-C', project.path, 'for-each-ref', '--format=%(HEAD)%(refname)', 'refs/heads', ...KNOWN.slice(0, 3)],
+    { timeout: 5000, maxBuffer: 1 << 24, windowsHide: true }, (err, out) => resolve(err ? null : out.trimEnd().split('\n'))))
+  if (!refs || refs.some((r) => KNOWN.includes(r.slice(1)))) return null
+  if (cli && (await runCli(cli, ['repo', 'show', `--repo=id:${project.id}`, '--json'], 5000).catch(() => null))?.repo?.worktreeBaseRef) return null
+  const head = refs.find((r) => r.startsWith('*'))
+  if (!head) throw fail('action_failed', `Orca does not know which branch to start from in ${project.name}: it has no origin, main or master, and its main checkout is not on a branch with commits. Check out a branch there, then start the agent again`)
+  return head.slice('*refs/heads/'.length)
+}
+
 /** What workspace.create does, on a chosen model: only Orca's CLI takes one. Each value goes in its own argument, with
  *  its flag, so none is read as another flag. No time limit: Orca answers after the project's setup, and the CLI gives up
- *  by itself when Orca is gone. An error without a clear refusal has the code `unavailable`: the agent may be running. */
-async function launchOn(cli, { project, name, agent, model, effort, prompt }) {
+ *  by itself when Orca is gone. An error without a clear refusal has the code `unavailable`: the agent may be running.
+ *  With `ended`, Orca answered that the launch is over: only what it had made can still run. */
+async function launchOn(cli, { project, name, base, agent, model, effort, prompt }) {
   try {
-    const { launch } = await runCli(cli, ['worktree', 'create', `--repo=id:${project}`, `--name=${name}`, '--no-parent', `--agent=${agent}`, `--model=${model}`,
+    const { launch } = await runCli(cli, ['worktree', 'create', `--repo=id:${project}`, `--name=${name}`, ...(base ? [`--base-branch=${base}`] : []), '--no-parent', `--agent=${agent}`, `--model=${model}`,
       ...(effort ? [`--effort=${effort}`] : []), '--surface=terminal', `--prompt=${prompt}`, '--json'], 0)
     // It names the worktree in another way than workspace.list: look() finds it by its name.
     return { workspaceId: null, terminalId: launch?.outcome?.handle }
   } catch (e) {
-    throw fail(!e.code || e.code === 'agent_session_operation_unknown' ? 'unavailable' : 'action_failed', e.message)
+    if (e.code && e.code !== UNKNOWN) throw fail('action_failed', e.message)
+    // The CLI says the same for an error Orca answered with and for an answer that never came; only `cause` tells them
+    // apart. Orca's own answer is this code again, without its reason, or the reason in an Orca that does not hide it.
+    // Any other cause may be a lost answer.
+    const why = String(e.data?.cause ?? e.message)
+    if (why === UNKNOWN) throw fail('ended', 'Orca answered with an error, and its CLI does not say which. Try once with the model on Default: that way Orca gives the reason')
+    throw fail(/^Could not (resolve a|look up the) default base/.test(why) ? 'ended' : 'unavailable', why.slice(0, 300))
   }
 }
 
@@ -121,7 +149,7 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
     const { workspaces, truncated } = await call('workspace.list')
     // Made while nobody was listening (a restart, a lost answer): found by its name, which no other workspace has.
     const early = Date.now() - link.at < GRACE_MS
-    const w = link.workspace ? workspaces.find((x) => x.id === link.workspace) : workspaces.find((x) => x.projectId === link.project && x.name === link.name)
+    const w = link.workspace ? workspaces.find((x) => x.id === link.workspace) : workspaces.find((x) => isOf(x, link))
     if (!w) {
       if (truncated) return { state: 'unknown' }
       return { state: link.workspace ? 'removed' : early ? 'starting' : 'lost' }
@@ -207,6 +235,7 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         if (!p) throw fail('action_failed', 'That project is no longer one of the local Git projects in Orca; choose another')
         const now = await readyCard(board, id)
         const cli = model && await findCli({ cli: (await readConfig())?.cli }, CLI).catch((e) => { throw fail('action_failed', `choosing a model needs Orca's CLI: ${e.message}`) })
+        const base = model && await baseOf(p, cli)
         const claimed = await withdraw(board, id)
         if (claimed) throw fail('conflict', `An automation run already claimed ${id} and may be about to start it. If that run is over, move the card to Proposed, approve it again and start the agent`)
         // Saved before Orca is asked, so a restart halfway never leaves an agent the card does not know of.
@@ -224,14 +253,25 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         post()
         let made
         try {
-          made = model ? await launchOn(cli, { project: p.id, name, agent, model, effort, prompt })
-            : await call('workspace.create', { projectId: p.id, hostId: 'local', name, agent, prompt })
+          const params = { projectId: p.id, hostId: 'local', name, agent, prompt }
+          made = model ? await launchOn(cli, { project: p.id, name, base, agent, model, effort, prompt })
+            : await call('workspace.create', params).catch(async (e) => {
+              // Refused before anything was made.
+              const from = /Could not resolve a default base ref/.test(e.message) && await baseOf(p)
+              if (!from) throw e
+              return call('workspace.create', { ...params, baseBranch: from })
+            })
         } catch (e) {
           orca.log(`${id}: ${agent} did not start: ${e.code ?? 'error'}: ${e.message}`)
           // Orca names the workspace it had made at the end of its message; else it is looked for by its name.
           const [, told] = /; the workspace was created: (\S.*)$/s.exec(e.message) ?? []
-          const { workspaces } = await call('workspace.list').catch(() => ({ workspaces: [] }))
-          const there = told ?? workspaces.find((w) => w.projectId === p.id && w.name === name)?.id
+          const list = await call('workspace.list').catch(() => null)
+          const there = told ?? list?.workspaces.find((w) => isOf(w, { project: p.id, name }))?.id
+          // Orca is done with it: with no workspace, or no terminal in it, no agent runs, and the card is free now.
+          if (e.code === 'ended') {
+            const idle = there ? await call('terminal.list', { workspaceId: there }).then((r) => !r.terminals.length && !r.truncated, () => false) : list && !list.truncated
+            e.code = idle ? 'action_failed' : 'unavailable'
+          }
           // No answer is no proof that nothing happened: the card keeps the launch until Orca shows it, or time is up.
           if (UNSURE.includes(e.code)) {
             if (there) await set({ workspace: there })

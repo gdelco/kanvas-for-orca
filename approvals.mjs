@@ -171,7 +171,7 @@ export function runCli(cli, args, timeout) {
     let out = null
     try { out = JSON.parse(stdout) } catch { /* not JSON */ }
     if (!err && out?.ok) return resolve(out.result)
-    reject(Object.assign(new Error(String(out?.error?.message || stderr || err?.message || 'no answer from the orca CLI').trim().split('\n')[0].slice(0, 300)), { code: out?.error?.code }))
+    reject(Object.assign(new Error(String(out?.error?.message || stderr || err?.message || 'no answer from the orca CLI').trim().split('\n')[0].slice(0, 300)), { code: out?.error?.code, data: out?.error?.data }))
   }))
 }
 

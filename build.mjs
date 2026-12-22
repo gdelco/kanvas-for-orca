@@ -67,7 +67,7 @@ export const PATCHES = [
   openMenu(r.left, r.bottom + 6, boardMenu(), btn);
   menuEl?.querySelector('[aria-checked="true"]')?.focus({ preventScroll: true });
 }
-window.orcaKanvasPage = { h, modal, toast, icon, dropdown, render: () => render(), showBoardMenu: orcaShowBoardMenu };
+window.orcaKanvasPage = { h, modal, toast, icon, dropdown, closeMenu, render: () => render(), showBoardMenu: orcaShowBoardMenu };
 
 async function switchBoard(step) {`],
   // A menu of a dialog goes in it: outside, an open dialog covers it and takes its clicks.

@@ -46,7 +46,8 @@ starts until you press **Start agent**:
   created.
 - **Model and effort**: optional, in one menu. **Default** is what the agent uses by default. For Claude the menu has
   Fable, Opus, Sonnet and Haiku, which always mean the latest one; **Other…** takes any name or id the agent's own CLI
-  takes. Orca takes an effort only with a model, so the levels appear once there is one. The dialog remembers the last
+  takes. Orca takes an effort only with a model, so the levels are off until there is one; choosing a model leaves the
+  menu open for them. The dialog remembers the last
   choice for each agent. Orca 1.4.279 can start Claude, Codex, Cursor, Grok, Antigravity, Pi (`provider/id`), OMP, Muse
   and CodeBuddy on a model; for other agents the dialog does not have this button (Orca sets OpenCode's model only in a
   workspace that already exists). If Orca refuses the choice, for example an effort that model does not have, nothing is
@@ -63,8 +64,13 @@ the workspace also gives `KANVAS_BOARD` to the agents Orca starts there later in
 
 With a model chosen, the launch goes through Orca's CLI (`orca worktree create`), because the plugin API takes no model: it
 must be on `PATH`, or named in `orcaCli` of the [config](#set-it-up). Everything below is the same. One difference: when
-Orca makes the workspace and then fails to start the agent, that command may only say that it does not know. The card then
-waits as if Orca had not answered, and says **Closed** instead of **Not started**.
+Orca cannot make the workspace or start the agent, that command often says only that it failed. The page then tells you so,
+and starting once with the model on **Default** gives Orca's own reason. If the workspace is there with a terminal in it,
+the agent may be running, so the card waits as if Orca had not answered.
+
+The new branch starts from the project's base branch: the one set in Orca, or its remote's, or `main` or `master`. When
+Orca finds none (for example a project with no remote whose only branch is `development`), it starts from the branch the
+project's main checkout is on. If that one is on no branch, nothing is created and the page says so.
 
 Just before it starts, the plugin checks again that the card is ready and the project is one of those offered. A card has
 one agent at a time: a double click, a second tab or a retry does not start another one.

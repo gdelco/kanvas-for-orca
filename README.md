@@ -99,7 +99,7 @@ with your project if you want to share the board; nothing else needs to be kept.
 ## Access and privacy
 
 The plugin runs as a **trusted worker**: Orca starts its code as a Node.js process with your user account's access to
-this computer. It uses that access only to read and write the files listed above, and to run the `orca` commands named
+this computer. It uses that access only to read and write the files listed above, and to run the commands named
 below. It asks Orca for:
 
 - **workspace:read**, to list your projects and find the folders and boards in them;
@@ -128,17 +128,19 @@ The board page runs in Orca's isolated editor frame under a strict Content Secur
 network and talks only to the plugin's worker. Links open in your browser, after Orca asks. The plugin does not look a
 pull request up: it only recognizes the shape of its address, and says nothing of its state.
 
-The plugin has no telemetry and makes no network requests. It runs only three commands, all of Orca's own CLI and without a
-shell:
+The plugin has no telemetry and makes no network requests. It runs only these commands, without a shell. The `orca` ones
+are Orca's own CLI:
 
 - `orca agent installed --json`, when you open the **Start agent…** dialog, to list the agents this computer has (the
   plugin API has no way to ask);
 - `orca worktree create --repo=id:<project> --name=<workspace> --no-parent --agent=<agent> --model=<model>
-  --effort=<effort> --surface=terminal --prompt=<prompt> --json`, only when you press **Start agent** with a model chosen
-  (the plugin API takes none), instead of `workspace.create`. Orca takes it as a command of its CLI, not as
-  an action of the plugin. The prompt is an argument of that process: until Orca answers, which is after the project's
-  setup, any program or user of this computer that can list its processes can read it. Without a model, the prompt goes
-  through the plugin API;
+  --effort=<effort> --surface=terminal --prompt=<prompt> --json` (and `--base-branch=<branch>` where Orca finds none),
+  only when you press **Start agent** with a model chosen (the plugin API takes none), instead of `workspace.create`.
+  Orca takes it as a command of its CLI, not as an action of the plugin. The prompt is an argument of that process:
+  until Orca answers, which is after the project's setup, any program or user of this computer that can list its
+  processes can read it. Without a model, the prompt goes through the plugin API;
+- `git for-each-ref` in the project you chose and, if it has no base branch Orca would find, `orca repo show
+  --repo=id:<project> --json`, when you press **Start agent**: they only read which branch the new one can start from;
 - `orca automations run --id <your automation> --json`, only when you configure agent approvals, to start the automation
   you named.
 

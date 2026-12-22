@@ -283,7 +283,7 @@
   function pill(name, items) {
     const { h, icon, dropdown } = kanvas()
     const btn = h('button', { type: 'button', class: 'orca-pill', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => {
-      dropdown(btn, items().map((x) => (x?.checked ? { ...x, icon: 'check' } : x)), { cls: 'orca-menu', label: name })
+      dropdown(btn, items().map((x) => (x?.checked == null ? x : { ...x, icon: 'check' })), { cls: 'orca-menu', label: name })
       const menu = /** @type {HTMLElement} */ (document.querySelector('.orca-menu')), at = btn.getBoundingClientRect()
       if (!menu) return // this press closed it
       if (at.bottom + 6 + menu.offsetHeight > innerHeight - 4) menu.style.top = `${Math.max(4, at.top - 6 - menu.offsetHeight)}px`
@@ -311,7 +311,7 @@
   // What the person chose for a card whose agent did not start, for the next try.
   const kept = new Map()
   async function startAgent(id) {
-    const { h, modal, toast } = kanvas()
+    const { h, modal, toast, icon, closeMenu } = kanvas()
     let o
     try { o = await ask('agent.options', { task: id }) } catch (e) { return toast(`Could not start an agent on ${id}: ${e.message}`, 'error') }
     if (document.querySelector('dialog[open]')) return // a second click on "Start agent…"
@@ -328,14 +328,28 @@
     const agent = pill('Agent', () => choices('agents', o.agents.map((a) => ({ label: a.name, checked: a === now.agent, run: () => { now.agent = a; show() } })),
       o.detected ? null : 'Orca did not say which agents are installed here; these are common ones.'))
     const model = pill('Model and effort', () => {
-      const { model: m, effort, other } = pick(), set = (x) => () => { Object.assign(pick(), x); show() }
-      return [{ head: 'Model' }, { label: 'Default', checked: !m && !other, run: set({ model: '', other: false }) },
-        ...now.agent.models.map((x) => ({ label: readable(x), checked: m === x && !other, run: set({ model: x, other: false }) })),
-        { label: 'Other…', checked: other, run: () => { if (!other) set({ model: '', other: true })(); written.focus(); written.select() } },
-        ...(m ? ['sep', { head: 'Effort' }, ...['', ...now.agent.efforts].map((x) => ({ label: x ? readable(x) : 'Default effort', checked: effort === x, run: set({ effort: x }) }))] : [])]
+      // A model leaves the menu open, as it is, to choose the effort in it; the effort closes it.
+      const head = h('div', { class: 'ctx-head' }), all = []
+      const item = (label, on, run, closes) => {
+        const btn = h('button', { type: 'button', role: 'menuitemradio', onclick: () => { if (closes) closeMenu(true); run(); show(); mark() } }, icon('check'), h('span', { class: 'lbl' }, label))
+        all.push([btn, on])
+        return { node: btn }
+      }
+      const { models, efforts, latest } = now.agent, set = (x) => () => Object.assign(pick(), x)
+      const list = [{ head: 'Model' }, item('Default', (p) => !p.model && !p.other, set({ model: '', other: false })),
+        ...models.map((x) => item([readable(x), latest && h('small', {}, 'latest version')], (p) => p.model === x && !p.other, set({ model: x, other: false }))),
+        item('Other…', (p) => p.other, () => { if (!pick().other) set({ model: '', other: true })(); show(); written.focus(); written.select() }, true),
+        'sep', { node: head }, ...['', ...efforts].map((x) => item(x ? readable(x) : 'Default effort', (p) => (p.model ? p.effort : '') === x, set({ effort: x }), true))]
+      const mark = () => {
+        const p = pick()
+        head.textContent = p.model ? 'Effort' : 'Effort: choose a model first'
+        all.forEach(([btn, on], i) => { btn.setAttribute('aria-checked', String(on(p))); btn.disabled = i > models.length + 1 && !p.model })
+      }
+      mark()
+      return list
     })
     const written = h('input', { class: 'orca-other', 'aria-label': 'Model name', placeholder: 'Model name', maxlength: 128, pattern: '[A-Za-z0-9][\\w.:\\/@+\\[\\]\\-]*', title: 'Letters, digits and . : / @ + _ - [ ]', autocomplete: 'off', spellcheck: 'false', oninput: () => { pick().model = written.value; show() },
-      onkeydown: (e) => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); if (written.reportValidity()) model.focus() } } }) // Enter ends the name; it does not start the agent
+      onkeydown: (e) => { if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); if (!written.reportValidity()) return; model.click(); Array.from(/** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('.orca-menu [aria-checked=true]'))).at(-1)?.focus() } } }) // Enter ends the name and goes on to the effort; it does not start the agent
     const show = () => {
       const { model: m, effort, other } = pick(), level = m && effort ? readable(effort) : ''
       project.says(now.project?.name ?? 'Choose a project', '', drawn(FOLDER))
@@ -368,7 +382,7 @@
       else toast(`Agent started on ${id}, in the workspace ${r.workspace}`)
     } catch (e) {
       kept.set(id, chosen)
-      if (['timeout', 'unavailable', 'cancelled'].includes(e.code)) toast(`Orca did not say whether the agent of ${id} started; the card will show it`)
+      if (['timeout', 'unavailable', 'cancelled'].includes(e.code)) toast(`Orca did not say whether the agent of ${id} started; the card will show it. ${e.message}`)
       else toast(`No agent was started on ${id}: ${e.message}`, 'error')
     }
     showAgents()
@@ -416,6 +430,7 @@ dialog.dlg:has(.orca-ask) { width: min(640px, calc(100vw - 32px)); border-radius
 .ctx-menu.orca-menu { min-width: 180px; max-width: min(420px, calc(100vw - 8px)); max-height: min(440px, calc(100vh - 8px)); overflow-y: auto; border-radius: 10px; }
 .orca-menu button { flex: none; flex-direction: row-reverse; border-radius: 6px; }
 .ctx-menu.orca-menu button:enabled:is(:hover, :focus-visible) { background: color-mix(in srgb, var(--text) 9%, transparent); outline: none; }
+.orca-menu [aria-checked=false] > .icon { visibility: hidden; }
 .orca-menu .lbl { display: flex; align-items: baseline; gap: 16px; }
 .ctx-menu.orca-menu .lbl small { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; text-align: right; color: var(--muted); }
 .orca-menu .ctx-head { max-width: 260px; }

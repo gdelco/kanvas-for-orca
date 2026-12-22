@@ -32,7 +32,7 @@ function setup() {
   const sock = path.join(bin, 'sock')
   writeFileSync(path.join(bin, 'ask.cjs'), `let said = ''; const s = require('node:net').connect(${JSON.stringify(sock)}); s.end(JSON.stringify(process.argv.slice(2)))
 s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said); process.exitCode = said.includes('"ok":true') ? 0 : 1 })`)
-  writeFileSync(cli, `#!/bin/sh\n[ "$1" = worktree ] && exec "${process.execPath}" "${bin}/ask.cjs" "$@"\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
+  writeFileSync(cli, `#!/bin/sh\n[ "$1" = repo ] && [ -f "${bin}/repo" ] && exec cat "${bin}/repo"\n[ "$1" = worktree ] && exec "${process.execPath}" "${bin}/ask.cjs" "$@"\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
   chmodSync(cli, 0o755)
   process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
   const file = path.join(dir, 'kanvas.json')
@@ -264,9 +264,32 @@ on('on a chosen model the same holds: a refusal, a workspace without its agent, 
   t.orca.cli = async (p) => { await t.orca.made(p, false); return refused('action_failed', 'claude could not start') }
   assert.equal((await start()).error, 'claude could not start')
   assert.deepEqual([(await state()).state, (await state()).error], ['failed', 'claude could not start'])
-  // The CLI does not know, or ended without a word, with or without a workspace: the card waits, and no second agent.
+  // Orca answered with an error the CLI does not pass on, or passes on as a cause (an Orca that cannot repeat a launch).
+  const unknown = (cause) => ({ ok: false, error: { code: 'agent_session_operation_unknown', message: 'Orca could not confirm the launch outcome; the agent may already be running and the prompt may already be submitted.', data: { launchOutcome: 'unknown', cause } } })
+  const before = await state()
+  for (const [cause, says] of [['agent_session_operation_unknown', /answered with an error, and its CLI does not say which/], ['Could not resolve a default base ref for this repo. Pass an explicit --base-branch and try again.', /^Could not resolve a default base ref/]]) {
+    t.orca.cli = async () => unknown(cause)
+    const e = await start().catch((x) => x)
+    assert.equal(e.code, 'action_failed')
+    assert.match(e.message, says)
+    assert.deepEqual(await state(), before, 'free at once')
+  }
+  // The same with a workspace: without a terminal nothing runs in it; with one, the agent may, and the card waits.
+  t.orca.cli = async (p) => { await t.orca.made(p, false); Object.assign(t.orca.workspaces.at(-1), { name: 'half made' }); return unknown('agent_session_operation_unknown') }
+  assert.match((await start()).error, /answered with an error/)
+  assert.equal((await state()).state, 'failed')
+  t.orca.cli = async (p) => { const { workspaceId } = await t.orca.made(p, false); t.orca.terminals[workspaceId].push({ id: 'term_setup' }); return unknown('agent_session_operation_unknown') }
+  await assert.rejects(start(), (e) => e.code === 'unavailable')
+  assert.equal((await state()).state, 'starting')
+  await assert.rejects(start(), /already has an agent/)
+  link().at -= 6 * 60000
+  // A name already used: Orca's own words, nothing made.
+  t.orca.cli = async () => refused('worktree_create_collision', 'Branch "ap-04" already exists locally.')
+  await assert.rejects(start(), /Branch "ap-04" already exists locally/)
+  assert.equal((await state()).state, 'closed')
+  // The answer was lost, or never came, with or without a workspace: the card waits, and no second agent.
   for (const made of [true, false]) {
-    for (const out of [refused('agent_session_operation_unknown', 'Orca could not confirm the launch outcome'), null]) {
+    for (const out of [unknown('Orca closed the connection before responding.'), unknown('Timed out waiting for the Orca runtime to respond.'), unknown('something new'), refused('agent_session_operation_unknown', 'Orca could not confirm the launch outcome'), null]) {
       t.orca.cli = async (p) => { if (made) await t.orca.made(p, false); return out }
       const e = await start().catch((x) => x)
       assert.equal(e.code, 'unavailable')
@@ -291,6 +314,47 @@ on('on a chosen model the same holds: a refusal, a workspace without its agent, 
   assert.deepEqual([(await state()).state, (await state()).terminal], ['working', true])
   await assert.rejects(start(), /already has an agent/)
   assert.equal(t.orca.cliCalls.length, n + 1)
+})
+
+on('a project where Orca knows no base branch: from the one of its main checkout, both ways, and only there', async (t) => {
+  const git = (...args) => execFileSync('git', ['-C', t.app, '-c', 'user.name=x', '-c', 'user.email=x@example.org', ...args], { stdio: 'pipe' })
+  const opus = { model: 'opus' }, base = () => t.orca.cliCalls.at(-1).filter((a) => a.startsWith('--base-branch'))
+  const again = () => { for (const v of Object.values(t.orca.storage)) if (v.cards) v.cards = {} }
+  // As Orca: it makes nothing without a base when it finds none of its own.
+  const { create } = t.orca
+  let known = false
+  t.orca.create = async (p) => { if (!known && !p.baseBranch) throw hostError('action_failed', 'Could not resolve a default base ref for this repo. Pass an explicit --base-branch and try again.'); return create(p) }
+  git('init', '-q', '-b', 'development')
+  // No commit yet, then a checkout on no branch: said, nothing made, the card as it was.
+  for (const prepare of [() => {}, () => { git('commit', '-q', '--allow-empty', '-m', 'one'); git('checkout', '-q', '--detach') }]) {
+    prepare()
+    for (const input of [opus, {}]) await assert.rejects(t.start(input), /does not know which branch to start from in app: .* not on a branch with commits/)
+  }
+  assert.deepEqual([t.orca.cliCalls, await t.ask('agent.state'), t.orca.launched], [[], {}, []])
+  git('checkout', '-q', 'development')
+  await t.start(opus)
+  assert.deepEqual(base(), ['--base-branch=development'])
+  again()
+  await t.start()
+  assert.equal(t.creates().at(-1).baseBranch, 'development')
+  assert.equal(t.creates().filter((c) => c.baseBranch).length, 1)
+  // Orca has its own: the project's setting, main, or the remote's. Then no other is given.
+  writeFileSync(path.join(t.bin, 'repo'), '{"ok":true,"result":{"repo":{"id":"p-app","worktreeBaseRef":"release"}}}')
+  again()
+  await t.start(opus)
+  assert.deepEqual(base(), [])
+  rmSync(path.join(t.bin, 'repo'))
+  for (const ref of ['refs/heads/main', 'refs/remotes/origin/master']) {
+    git('update-ref', ref, 'HEAD')
+    again()
+    await t.start(opus)
+    assert.deepEqual(base(), [], ref)
+    git('update-ref', '-d', ref)
+  }
+  known = true
+  again()
+  await t.start()
+  assert.equal(t.creates().at(-1).baseBranch, undefined)
 })
 
 on('nothing else starts an agent: approving, moving, YOLO and writes of the CLI or an agent', async (t) => {
