@@ -1,17 +1,20 @@
-// Who works on each board, as the person chose in the Kanvas panel: nobody (the default: approving only approves), or an
-// agent for each card, which starts when they approve it. The settings live in the plugin's own storage on this
-// computer, one key per board: nothing in a repository, a board or a card can turn them on, raise the limit, or choose the
-// agent or its model. The approvals that wait are in the registry of approvals.mjs, and the launches in agents.mjs.
+// Who works on each board, as the person chose in the Kanvas panel: nobody (the default: approving only approves), one of
+// their Orca bots, which gets a message with what they approve and starts its own agents, or an agent for each card, which
+// starts when they approve it. The settings live in the plugin's own storage on this computer, one key per board: nothing
+// in a repository, a board or a card can turn them on, raise the limit, or choose the bot, the agent or its model. The
+// approvals that wait are in the registry of approvals.mjs, the launches in agents.mjs and the messages in bots.mjs.
 import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { checkAgent } from './agents.mjs'
 import { holdsPlace } from './approvals.mjs'
+import { isBot, isChat, listBots, sendToBot } from './bots.mjs'
 
 const KEY = 'auto/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
-const WHO = ['nobody', 'agent']
-/** `project` null: only the cards with a `Repo:` line get an agent. */
-const OFF = { who: 'nobody', paused: false, project: null, agent: null, model: '', effort: '', limit: 2 }
+const WHO = ['nobody', 'bot', 'agent']
+/** `bot`: { id, name }. `chat` null: the first message starts a chat of this board, and the next ones go there.
+ *  `project` null: only the cards with a `Repo:` line get an agent. */
+const OFF = { who: 'nobody', paused: false, bot: null, chat: null, project: null, agent: null, model: '', effort: '', limit: 2 }
 export const MAX_LIMIT = 10
 const fail = (message) => Object.assign(new Error(message), { code: 'invalid_params' })
 
@@ -22,6 +25,8 @@ export function auto(orca, { started, approved }) {
   const save = (board, next) => orca.storage.set(keyOf(board), { board, settings: next })
   /** @type {Promise<unknown>} */
   let chain = Promise.resolve()
+  /** One change of the settings at a time. */
+  const serial = (fn) => { const run = chain.then(fn); chain = run.catch(() => {}); return run }
 
   const self = {
     settings,
@@ -30,16 +35,33 @@ export function auto(orca, { started, approved }) {
     launchedAt: started.launchedAt,
     start: (board, id, s) => started.startAuto(board, id, s),
 
+    /** A message to the bot of this board: one chat for all of them, so that the bot remembers. */
+    async send(board, m) {
+      const chat = await sendToBot(board, m)
+      await serial(async () => { const s = await settings(board); if (s.bot?.id === m.bot.id && s.chat === m.chat && chat !== m.chat) await save(board, { ...s, chat }) })
+    },
+    noChat: (board) => serial(async () => save(board, { ...(await settings(board)), chat: null })),
+
+    /** The bots to choose from. One that has a new name in Orca has it here too. */
+    async bots() {
+      const bots = await listBots()
+      for (const board of await self.boards()) await serial(async () => {
+        const s = await settings(board), now = bots.find((b) => b.id === s.bot?.id)
+        if (now && now.name !== s.bot.name) await save(board, { ...s, bot: { id: now.id, name: now.name } })
+      })
+      return bots
+    },
+
     /** The boards where somebody works. */
     async boards() {
       const kept = await Promise.all((await orca.storage.keys()).filter((k) => k.startsWith(KEY)).map((k) => orca.storage.get(k)))
       return kept.filter((x) => x && x.settings.who !== 'nobody').map((x) => x.board)
     },
 
-    /** Changes some settings of a board, one change at a time. With another `who`, no approval from before
-     *  counts. */
+    /** Changes some settings of a board. With another `who`, no approval from before counts; with another bot, those that
+     *  wait go to that one. */
     set(board, input) {
-      const run = chain.then(async () => {
+      return serial(async () => {
         const was = await settings(board), next = { ...was }
         for (const [key, value] of Object.entries(input ?? {})) {
           if (!Object.hasOwn(OFF, key)) throw fail(`Unknown setting: ${key}`)
@@ -49,15 +71,16 @@ export function auto(orca, { started, approved }) {
         if (typeof next.paused !== 'boolean') throw fail('paused is true or false')
         if (!Number.isInteger(next.limit) || next.limit < 1 || next.limit > MAX_LIMIT) throw fail(`From 1 to ${MAX_LIMIT} agents can work at once`)
         if (next.project !== null && typeof next.project !== 'string') throw fail('Choose a project')
+        if (next.bot !== null && !isBot(next.bot) || next.who === 'bot' && !next.bot) throw fail('Choose a bot')
+        if (next.bot?.id !== was.bot?.id && !Object.hasOwn(input, 'chat')) next.chat = null
+        if (!isChat(next.chat)) throw fail('Choose a chat')
         if (next.who === 'agent' || next.agent !== null) checkAgent(next)
         if (next.who !== 'nobody' && (await approved().now(board)).automation) throw fail('This board has an automation in approvals.json. Take it out of there first')
-        if (next.who !== was.who) await approved().drop(board)
+        if (next.who !== was.who || next.bot?.id !== was.bot?.id) await approved().drop(board, next.who === was.who)
         await save(board, next)
         if (next.who !== 'nobody') approved().wake(board)
         changed()
       })
-      chain = run.catch(() => {})
-      return run
     },
 
     /** The board has an automation now, which goes first. */
@@ -66,18 +89,19 @@ export function auto(orca, { started, approved }) {
     },
 
     /** Each card's agent, and the cards approved that have none yet: `queued`, or `stopped` when none will start, with
-     *  `why`. With an agent for each card, also what the page says when a card is approved: `auto`. */
+     *  `why`. Where somebody works, also what the page says when a card is approved: `auto`. */
     async cards(file) {
       const board = await fs.realpath(file)
       const [cards, { settings: s, automation, hold, queue }] = await Promise.all([started.state(board), approved().now(board)])
-      if (automation || s.who !== 'agent') return cards
-      let free = s.limit - Object.values(cards).filter((c) => holdsPlace(c.state)).length
-      for (const { id, unmet, error } of queue) {
+      if (automation || s.who === 'nobody') return cards
+      const bot = s.who === 'bot' ? s.bot.name : null
+      let free = bot ? Infinity : s.limit - Object.values(cards).filter((c) => holdsPlace(c.state)).length
+      for (const { id, unmet, error, ended } of queue) {
         if (cards[id]?.live) continue
-        const why = error ?? hold ?? (unmet ? `it waits for ${unmet.join(', ')}` : free-- > 0 ? 'in a few seconds' : `it waits for a place: ${s.limit} at once`)
-        cards[id] = { state: error ? 'stopped' : 'queued', live: false, terminal: false, agent: s.agent, model: null, project: null, name: null, error: null, why }
+        const why = (ended && error) || hold || (unmet ? `it waits for ${unmet.join(', ')}` : error || (free-- > 0 ? 'in a few seconds' : `it waits for a place: ${s.limit} at once`))
+        cards[id] = { state: ended ? 'stopped' : error ? 'unsent' : 'queued', live: false, terminal: false, agent: bot ?? s.agent, bot: !!bot, model: null, project: null, name: null, error: null, why }
       }
-      return { ...cards, auto: { limit: s.limit, free: Math.max(0, free), hold } }
+      return { ...cards, auto: { ...(bot ? { bot } : { limit: s.limit, free: Math.max(0, free) }), hold } }
     },
   }
   return self

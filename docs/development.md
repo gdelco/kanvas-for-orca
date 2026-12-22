@@ -12,7 +12,8 @@ the `orca` CLI) and Node.js 20.6 or newer; `orca plugin test` falls back to the 
 | `agents.mjs` | Agents started from a card: what the dialog offers, the launch, and each card's agent. |
 | `models.mjs` | How each agent's own tool is asked for its models and efforts, and how its answer is read. No model or level is written here. |
 | `auto.mjs` | Who works on each board: the settings of the panel, and what waits. |
-| `approvals.mjs` | What a person's approvals start (docs/agents.md): the registry, an agent on each card or an automation, and the agent's receiver CLI. |
+| `bots.mjs` | The person's Orca bots: the list, and the message each one gets by Orca's own mail. |
+| `approvals.mjs` | What a person's approvals start (docs/agents.md): the registry, an agent on each card, a message to a bot or an automation, and the agent's receiver CLI. |
 | `panel.tsx` | The **Kanvas** sidebar panel (Orca components). |
 | `editor/kanvas.html` | Kanvas 0.5.0's page with the changes in `build.mjs`. Generated: do not edit by hand. |
 | `editor/bridge.js` | Loaded by the page first: routes its server requests to the worker, the board menu, New board, Start agent…, a card's agent and pull request. |

@@ -148,14 +148,15 @@
   // replays it on a 409), so the ids travel with every attempt of that save and with no other one.
   page.orcaKanvasApproval = (ids, fn) => Object.assign((b) => fn(b), { orcaKanvasApprove: ids })
 
-  // Where an agent starts on each card a person approves (the Kanvas panel), what is about to happen goes with the words of
-  // that Approve, whose Undo is there. `unmet` is the page's own: the dependencies of a card that are not done.
+  // Where a bot is told what a person approves, or an agent starts on each card (the Kanvas panel), what is about to happen
+  // goes with the words of that Approve, whose Undo is there. `unmet` is the page's own: the dependencies of a card that are not done.
   page.orcaKanvasThen = (/** @type {any[]} */ tasks, /** @type {(t: any) => string[]} */ unmet, /** @type {string} */ said) => {
     const now = agents?.auto
     if (!now) return said
     const agentsStart = (n) => (n === 1 ? '1 agent starts' : `${n} agents start`), wait = (n, what) => n > 0 && `${n} ${n === 1 ? 'waits' : 'wait'} for ${what}`
     const blocked = tasks.filter((t) => unmet(t).length).length, first = Math.min(tasks.length - blocked, now.free), [t] = tasks
-    const then = now.hold ? `No agent starts yet: ${now.hold}`
+    const then = now.bot ? (now.hold ? `${now.bot} is not told yet: ${now.hold}` : blocked === tasks.length ? `${now.bot} is told once ${tasks.length > 1 ? 'the cards they wait for are' : `${unmet(t).join(', ')} ${unmet(t).length > 1 ? 'are' : 'is'}`} done` : [`${now.bot} is told in a few seconds`, wait(blocked, 'other cards')].filter(Boolean).join('; '))
+      : now.hold ? `No agent starts yet: ${now.hold}`
       : tasks.length > 1 ? [first && `${agentsStart(first)} in a few seconds`, wait(tasks.length - blocked - first, `a place (${now.limit} at once)`), wait(blocked, 'other cards')].filter(Boolean).join('; ')
       : blocked ? `An agent starts once ${unmet(t).join(', ')} ${unmet(t).length > 1 ? 'are' : 'is'} done` : first ? 'An agent starts in a few seconds' : `An agent starts when there is a place: ${now.limit} at once`
     return `${said.replace(/\.$/, '')}. ${then}.`
@@ -219,7 +220,7 @@
   // Orca tells it; nothing of this is in kanvas.json.
   /** @type {null | Record<string, any>} */
   let agents = null // until the worker says
-  const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started', queued: 'Queued', stopped: 'Not started' }
+  const WORDS = { starting: 'Starting', working: 'Working', waiting: 'Waiting', blocked: 'Waiting', done: 'Finished', open: 'Open', unknown: 'Unknown', closed: 'Closed', removed: 'Removed', failed: 'Not started', lost: 'Not started', queued: 'Queued', stopped: 'Not started', unsent: 'Not sent' }
   const agentSays = (/** @type {any} */ a) => ({
     starting: 'is starting: Orca is making its workspace or running the project\'s setup',
     working: 'is working',
@@ -232,8 +233,9 @@
     removed: `is gone: its workspace ${a.name} no longer exists`,
     failed: `did not start: ${a.error}`,
     lost: 'did not start: Orca has no workspace for it',
-    queued: `starts here by itself: ${a.why}`,
-    stopped: `did not start by itself: ${a.why}`,
+    queued: `${a.bot ? 'is told about this card' : 'starts here by itself'}: ${a.why}`,
+    stopped: `${a.bot ? 'was not told about this card' : 'did not start by itself'}: ${a.why}`,
+    unsent: `is not told yet: ${a.why}. It is tried every minute`,
   })[a.state]
   // One that is gone says nothing on a card that is done.
   const agentOf = (t) => { const a = agents?.[t.id.toUpperCase()]; return a && (a.live || t.state !== 'done') ? a : null }
@@ -483,7 +485,7 @@ a.orca-chip:hover { background: var(--surface-2); text-decoration: underline; }
 .orca-working { border-color: var(--doing); }
 .orca-waiting, .orca-blocked { border-color: var(--accent); font-weight: 650; }
 .orca-done { border-color: var(--done); }
-.orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped { border-style: dashed; color: var(--muted); }
+.orca-closed, .orca-removed, .orca-failed, .orca-lost, .orca-queued, .orca-stopped, .orca-unsent { border-style: dashed; color: var(--muted); }
 .orca-links { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
 .orca-links > div { display: flex; align-items: center; gap: 8px; }
 .orca-links .grow { flex: 1; min-width: 0; color: var(--muted); overflow-wrap: anywhere; }

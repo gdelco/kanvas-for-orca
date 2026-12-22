@@ -27,7 +27,7 @@ const KEY = 'agents/'
 const keyOf = (board) => KEY + createHash('sha256').update(board).digest('hex').slice(0, 16)
 const fail = (code, message) => Object.assign(new Error(message), { code })
 // On Linux `orca` is often the screen reader: there, only the name that is surely Orca's.
-const CLI = process.platform === 'linux' ? ['orca-ide'] : undefined
+export const CLI = process.platform === 'linux' ? ['orca-ide'] : undefined
 
 /** Whether an agent of a card, in this state, is still there: then no other one starts for that card. */
 export const isLive = (state) => !['closed', 'removed', 'failed', 'lost'].includes(state)
@@ -49,11 +49,13 @@ export function preselect(desc, projects, own) {
   return hits.length === 1 ? hits[0].id : null
 }
 
+/** A path as a word of a command. */
+export const quoted = (file) => (/^[\w@%+=:,./-]+$/.test(file) ? file : process.platform === 'win32' ? `"${file}"` : `'${file.replaceAll("'", `'\\''`)}'`)
+
 /** The prompt the dialog shows, to edit or send as it is. The card's text is not in it: the agent reads it with
  *  `kanvas show`. `--board` goes in each command because the agent works in another folder, maybe another project. */
 export function defaultPrompt(board, id) {
-  const quoted = /^[\w@%+=:,./-]+$/.test(board) ? board : process.platform === 'win32' ? `"${board}"` : `'${board.replaceAll("'", `'\\''`)}'`
-  const kanvas = `kanvas --board ${quoted}`
+  const kanvas = `kanvas --board ${quoted(board)}`
   return `Work on card ${id} of a Kanvas board, with these commands:
 - Read it first: \`${kanvas} show ${id}\`
 - Before you change anything: \`${kanvas} start ${id} -m "Plan: ..."\`. If it is refused, stop and say why.
@@ -124,7 +126,7 @@ export function checkAgent({ agent, model, effort }) {
   if (effort !== '' && (typeof effort !== 'string' || !EFFORT_RE.test(effort))) throw fail('invalid_params', 'An effort is 1 to 32 letters, digits, - and _, starting with a letter')
 }
 
-/** @param {any} orca @param {{ projects: () => Promise<any[]>, withdraw: (board: string, id: string) => Promise<{ at: string | null } | null>, installed?: typeof installedAgents }} deps */
+/** @param {any} orca @param {{ projects: () => Promise<any[]>, withdraw: (board: string, id: string) => Promise<{ at: string | null, bot: string | null } | null>, installed?: typeof installedAgents }} deps */
 export function agents(orca, { projects, withdraw, installed = installedAgents }) {
   const call = (method, params) => orca.host.call(method, params)
   const starting = new Set()
@@ -261,6 +263,7 @@ export function agents(orca, { projects, withdraw, installed = installedAgents }
         })
         const base = await baseOf(p, cli)
         const claimed = await withdraw(board, id)
+        if (claimed?.bot) throw fail('conflict', `${claimed.bot} already has ${id} and may be about to start an agent on it. If it is not, move the card to Proposed, approve it again and start the agent before ${claimed.bot} gets it`)
         if (claimed) throw fail('conflict', `An automation run already claimed ${id} and may be about to start it. If that run is over, move the card to Proposed, approve it again and start the agent`)
         // Saved before Orca is asked, so a restart halfway never leaves an agent the card does not know of.
         const name = `${id.toLowerCase()}-${randomBytes(3).toString('hex')}`

@@ -1318,10 +1318,10 @@ test('Start agent…: models that come late, a tool that fails, a model no longe
     cursor.fail('')
     cursor.says('Available models\n\nauto - <img src=x onerror=alert(1)> (current)\n')
     await open('Model and effort')
-    const menu = await t.evaluate(`JSON.stringify(document.querySelector('.ctx-menu').getBoundingClientRect())`)
+    const placed = () => t.evaluate(`Promise.all(document.querySelector('.ctx-menu').getAnimations().map((x) => x.finished)).then(() => JSON.stringify(document.querySelector('.ctx-menu').getBoundingClientRect()))`), menu = await placed()
     await take('Try again')
     await shows('<img src=x onerror=alert(1)>')
-    assert.equal(await t.evaluate(`JSON.stringify(document.querySelector('.ctx-menu').getBoundingClientRect())`), menu)
+    assert.equal(await placed(), menu)
     assert.equal(await t.evaluate(`document.querySelectorAll('.ctx-menu img').length`), 0, 'text, never HTML')
     assert.equal(cursor.calls().length, 2)
     await t.key('Escape', 'Escape', 27)
@@ -1407,6 +1407,69 @@ test('Start agent…: models that come late, a tool that fails, a model no longe
   }
 })
 
+/** What the tests of who works on a board do in the page: `approve` a card in its panel, and wait for its `chip` or a `toast`.
+ *  What the worker posts reaches the page, until `stop`. */
+function crewTools(t, state) {
+  let n = 0
+  const relay = setInterval(() => { for (; n < state.worker.posts.length; n++) t.evaluate(`window.__orcaPost?.(${JSON.stringify(state.worker.posts[n].event)}, {})`).catch(() => {}) }, 50)
+  return {
+    stop: () => clearInterval(relay),
+    toast: (text) => t.until(`document.querySelector('#toasts').textContent.includes(${JSON.stringify(text)})`, text),
+    chip: (id, word) => t.until(`document.querySelector('.card[data-id="${id}"] .orca-chip')?.textContent === '${word}'`, `${id} ${word}`),
+    approve: (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`).then(() => t.until(`document.querySelector('#panel .p-id, #panel').textContent.includes('${id}') && [...document.querySelectorAll('#panel .now-actions button')].some((x) => x.textContent === 'Approve')`, id))
+      .then(() => t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)),
+    /** One capture in light and dark, wide and narrow; then wide again (a narrow page does not draw the graph under a panel). */
+    async shots(b, name) {
+      for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
+        await b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
+        await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
+        await sleep(300)
+        await t.shot(`${name}-${theme}-${width}`)
+      }
+      await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
+    },
+  }
+}
+
+test('A bot on the board: Approve says it is told, and the card says when it is not', { skip, timeout: 60000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-')), bin = mkdtempSync(path.join(tmpdir(), 'kanvas-fake-orca-')), oldPath = process.env.PATH
+  writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const says = (out) => { for (const name of ['orca', 'orca-ide']) { writeFileSync(path.join(bin, name), `#!/bin/sh\necho '${JSON.stringify(out)}'\n`); chmodSync(path.join(bin, name), 0o755) } }
+  says({ ok: false, error: { code: 'bot_paused', message: 'paused' } })
+  const b = await browser(), was = { ...io }
+  let page
+  Object.assign(io, { delayMs: 1500, retryMs: 1500 })
+  process.env.PATH = `${bin}${path.delimiter}${oldPath}`
+  try {
+    await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
+    const t = tools(b), state = await openPlugin(b, dir)
+    page = crewTools(t, state)
+    await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    await t.click('#zoom-fit')
+    await state.worker.request('auto.set', { board: 'ws1', who: 'bot', bot: { id: 'b-1', name: 'Marta' } }, { panel: 'boards' })
+    await sleep(300)
+    await page.approve('AP-03')
+    await page.toast('Approved AP-03. Marta is told once AP-02, MP-04 are done.')
+    await page.approve('LN-03')
+    await page.toast('Approved LN-03. Marta is told')
+    agent(dir, (x) => { for (const id of ['MP-04', 'LN-02', 'AP-02']) x.tasks.find((k) => k.id === id).state = 'done' })
+    await page.chip('AP-03', 'Not sent')
+    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"] .orca-chip').title`), 'Marta is not told yet: Marta is paused in Orca. It is tried every minute')
+    if (shots) await page.shots(b, 'bot-not-sent')
+    says({ ok: true, result: { message: { id: 'msg_1', to_handle: 'orca_session_id:c-1' } } })
+    await t.until(`document.querySelector('.card[data-id="AP-03"] .orca-chip')?.textContent !== 'Not sent'`, 'sent')
+    assert.deepEqual([state.problems, state.refused], [[], []])
+    await state.worker.deactivate()
+  } finally {
+    page?.stop()
+    Object.assign(io, was)
+    process.env.PATH = oldPath
+    await b.close()
+    for (const d of [dir, bin]) rmSync(d, { recursive: true, force: true })
+  }
+})
+
 test('An agent for each card: Approve says what starts and what waits, its Undo cancels it, and the cards show it', { skip, timeout: 60000 }, async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-ui-'))
   writeFileSync(path.join(dir, 'kanvas.json'), readFileSync(SAMPLE))
@@ -1417,17 +1480,13 @@ test('An agent for each card: Approve says what starts and what waits, its Undo 
     'agents.list': ({ workspaceId }) => ({ agents: [{ terminalId: `term_${workspaceId}`, title: null, agent: 'claude', state: 'working', stateStartedAt: 1 }] }), 'terminal.list': { terminals: [], truncated: false },
     'workspace.create': (p) => { const id = `w${started.push(p)}`; workspaces.push({ id, kind: 'worktree', name: p.name, path: `/srv/code/${p.name}`, projectId: 'app', branch: p.name, hostId: 'local' }); return { workspaceId: id, terminalId: `term_${id}` } } }
   const b = await browser(), delay = io.delayMs
-  let relay
+  let page
   io.delayMs = 1500
   try {
     await b.send('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1000, deviceScaleFactor: 1, mobile: false })
     const t = tools(b), state = await openPlugin(b, dir, { results })
-    let n = 0
-    relay = setInterval(() => { for (; n < state.worker.posts.length; n++) t.evaluate(`window.__orcaPost?.(${JSON.stringify(state.worker.posts[n].event)}, {})`).catch(() => {}) }, 50) // what the worker posts reaches the page
-    const toast = (text) => t.until(`document.querySelector('#toasts').textContent.includes(${JSON.stringify(text)})`, text)
-    const approve = (id) => t.evaluate(`location.hash = ''; location.hash = '${id}'`).then(() => t.until(`document.querySelector('#panel .p-id, #panel').textContent.includes('${id}') && [...document.querySelectorAll('#panel .now-actions button')].some((x) => x.textContent === 'Approve')`, id))
-      .then(() => t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`))
-    const chip = (id, word) => t.until(`document.querySelector('.card[data-id="${id}"] .orca-chip')?.textContent === '${word}'`, `${id} ${word}`)
+    page = crewTools(t, state)
+    const { toast, approve, chip } = page
     await t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
     await t.click('#zoom-fit')
 
@@ -1463,16 +1522,11 @@ test('An agent for each card: Approve says what starts and what waits, its Undo 
     await sleep(1800)
     assert.equal(started.length, 2)
     assert.equal(await t.evaluate(`document.querySelector('.card[data-id="MP-13"] .orca-chip').title`), 'claude starts here by itself: it waits for a place: 2 at once')
-    if (shots) for (const [theme, width] of [['light', 1500], ['dark', 1500], ['light', 560], ['dark', 560]]) {
-      await b.send('Emulation.setDeviceMetricsOverride', { width, height: 1000, deviceScaleFactor: 1, mobile: false })
-      await b.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: theme }] })
-      await sleep(300)
-      await t.shot(`agent-per-card-${theme}-${width}`)
-    }
+    if (shots) await page.shots(b, 'agent-per-card')
     assert.deepEqual([state.problems, state.refused], [[], []])
     await state.worker.deactivate()
   } finally {
-    clearInterval(relay)
+    page?.stop()
     io.delayMs = delay
     await b.close()
     rmSync(dir, { recursive: true, force: true })

@@ -10,6 +10,7 @@ import path from 'node:path'
 import { agents } from './agents.mjs'
 import { auto } from './auto.mjs'
 import { approvals, approvedBy, holdsPlace, writeAtomic } from './approvals.mjs'
+import { listChats } from './bots.mjs'
 import { modelLists, stopTools } from './models.mjs'
 
 export const BOARD = 'kanvas.json'
@@ -561,12 +562,17 @@ export default function activate(orca) {
     const [{ settings, automation, hold }, { auto: _, ...cards }, board] = await Promise.all([approved.now(file), autos.cards(file), readable(file)])
     // What happens now, and what could not start while its card still waits for an agent.
     const todo = new Set(board?.tasks.filter((t) => t.state === 'todo').map((t) => t.id.toUpperCase()))
-    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c.state) || c.state === 'queued' || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
+    const rows = Object.entries(cards).filter(([id, c]) => holdsPlace(c.state) || ['queued', 'unsent'].includes(c.state) || (['stopped', 'failed', 'lost'].includes(c.state) && todo.has(id)))
     return { board: b.id, title: b.label, detail: b.detail, automation, settings, hold, cards: rows.map(([id, { state, agent, why, error }]) => ({ id, state, agent, why: why ?? error ?? null })) }
   })))
   orca.panels.handle('auto.choices', async (input) => {
     const o = await started.choices((await chosenBoard(input)).id)
     return { ...o, projects: o.projects.map((p) => ({ ...p, path: tilde(p.path) })) }
+  })
+  // The bots of the person, and with a `bot` also its chats.
+  orca.panels.handle('auto.bots', async (input) => {
+    const bots = await autos.bots(), bot = bots.find((b) => b.id === input?.bot)
+    return { bots, chats: bot ? await listChats(bot.id) : [] }
   })
   orca.panels.handle('auto.set', async (input, { panel }) => {
     if (panel.contributionId !== 'boards') throw fail('not_permitted', 'Only the Kanvas panel changes this')

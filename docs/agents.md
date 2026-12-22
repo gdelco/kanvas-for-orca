@@ -1,7 +1,7 @@
 # Agents and Kanvas for Orca
 
 Kanvas for Orca shows the board; agents work on it through the Kanvas CLI. This guide covers the everyday flow, **who
-works on a board** (nobody, or an agent for each card you approve), and the optional **agent approvals**, which let an
+works on a board** (nobody, one of your Orca bots, or an agent for each card you approve), and the optional **agent approvals**, which let an
 approval start an Orca automation of yours.
 
 ## 1. Agents on the board (no configuration)
@@ -196,11 +196,38 @@ Nothing is written in your worktrees: no copy of the board, no link.
 In the **Kanvas** panel, each board has one setting, **Who works on this board**:
 
 - **Nobody**: approving a card only approves it. **Start agent…** is always there.
+- **A bot**: one of your Orca bots is told what you approve in the editor. It decides who does the work and starts its own
+  agents. The plugin starts none.
 - **An agent for each card**: when you approve a card in the editor, an agent starts on it, as if you had pressed **Start
   agent…** with the choices of the panel and the prompt that dialog proposes. Everything said above about that agent holds.
 
 A board that your `approvals.json` gives to [an automation](#3-agent-approvals-optional-off-by-default) uses only that one.
 The panel says so, and does not offer another way.
+
+If you change this setting while something waits, what waits ends there: the cards stay in **To do**, and whoever comes next is
+told nothing of them. From one bot to another, what waits goes to the new one. What a bot already has, and agents already
+working, go on. A card never gets two agents: starting one takes it back from a bot that has not claimed it, and is refused
+once the bot has.
+
+### A bot
+
+Choose **A bot**, then the bot. There is nothing else to set up: no automation, no file, no ids.
+
+The first message starts a chat of this board with that bot, and all the next ones go there, so the bot remembers. You can
+choose another of its chats in **Chat**. If that chat is closed, the next message starts a new one.
+
+- Only what you do in the editor is told, as with an agent for each card: the **Approve** button, `A` and **Approve all**.
+- It waits 8 seconds, so that **Undo** cancels it, and all that you approve in a row is one message. A card that waits for
+  others is told once they are done. One edited after you approved it is not told: approve it again.
+- The message is fixed: the path of the board, the ids of the cards and the commands to run. It never has a title, a
+  description or a note. The bot reads each card with the Kanvas CLI, which it needs.
+- The bot claims the message with `node ~/.kanvas-for-orca/approvals.mjs claim <message> --board <kanvas.json>`, as the message
+  says. That works once, and answers which cards are still as you approved them (`ready`) and which are not (`skipped`, with the
+  reason). The [exit codes](#how-it-works) are those of agent approvals.
+- If the bot is paused or gone, or Orca does not take the message, the card and the **Kanvas** status bar item say so. The
+  message is kept, also when Orca restarts, and tried every minute and when you click that item. It arrives once.
+
+A bot runs on its own: a message can start work and use up its limits. **Pause** keeps what you do here until **Resume**.
 
 ### An agent for each card
 

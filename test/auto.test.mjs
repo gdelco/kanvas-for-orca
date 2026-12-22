@@ -3,23 +3,13 @@
 import { assert, hostError, mockHost, mount, test } from 'orca/testing'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { AUTOMATION, masked, on as onOrca, sleep, until } from './orca.mjs'
+import { AUTOMATION, cardsOn as on, masked, registry, sleep, until } from './orca.mjs'
 import { fakeTool } from './tools.mjs'
-import { holdsPlace, io, registryOf } from '../approvals.mjs'
+import { holdsPlace, registryOf } from '../approvals.mjs'
 import * as panel from '../panel.tsx'
 
 const AGENT = { who: 'agent', project: 'p-app', agent: 'claude' }
-/** A test where an approval waits `delay` ms, with `cards` proposed MP-11, MP-12… that wait for nothing. */
-const on = (name, fn, { delay = 150, cards = 0 } = {}) => onOrca(name, async (t) => {
-  const was = io.delayMs
-  io.delayMs = delay
-  t.ids = Array.from({ length: cards }, (_, i) => `MP-${11 + i}`)
-  if (cards) t.edit((b) => b.tasks.push(...t.ids.map((id) => ({ id, title: id, state: 'proposed', group: 'MP', deps: [], at: '2026-01-01T00:00:00Z', by: 'agent', desc: '', notes: [] }))))
-  t.edit((b, task) => { task('MP-04').state = 'done' }) // AP-03 waits for nothing
-  try { await fn(t) } finally { io.delayMs = was }
-})
 const names = (t) => t.orca.launched.map((x) => x.name.replace(/-[0-9a-f]{6}$/, '').toUpperCase())
-const registry = (t) => JSON.parse(readFileSync(registryOf(t.file), 'utf8'))
 const chips = async (t) => { const { auto, ...cards } = await t.ask('agent.state'); return Object.fromEntries(Object.entries(cards).map(([id, c]) => [id, c.state])) }
 /** Its turn is over, or its terminal is closed. */
 const ends = (t, id, state = 'done') => {
@@ -207,8 +197,8 @@ on('Pause keeps the cards waiting; with nobody they stay in To do, and turning i
   await sleep(500)
   assert.equal(names(t).length, 1)
   const { 'MP-12': c, auto } = await t.ask('agent.state')
-  assert.match(c.why, /paused on this board/)
-  assert.match(auto.hold, /paused on this board/)
+  assert.match(c.why, /this board is paused/)
+  assert.match(auto.hold, /this board is paused/)
   await t.who({ paused: false })
   await until(() => t.orca.launched.length === 2)
   assert.deepEqual(names(t), ['MP-11', 'MP-12'])
@@ -229,7 +219,7 @@ on('a board with an automation uses only it, also when the file comes later', as
   await t.approve('AP-03')
   await sleep(500)
   assert.deepEqual(t.creates(), [])
-  assert.equal(registry(t).approvals[0].auto, undefined)
+  assert.equal(registry(t).approvals[0].by, undefined)
   await assert.rejects(t.who(AGENT), /This board has an automation in approvals\.json/)
   const [b] = await t.orca.worker.request('auto.boards', {}, { panel: 'boards' })
   assert.deepEqual([b.automation, b.settings.who], [true, 'nobody'])
@@ -277,7 +267,7 @@ on('the Kanvas panel: nobody at first; an agent for each card with its project, 
   assert.equal(p.find({ type: 'Select', label: 'Agent' }), null)
   await p.select(radio, 'agent')
   await see(() => p.find({ type: 'Select', label: 'Project' }) && p.valueOf(radio) === 'agent')
-  assert.deepEqual(await set(), { who: 'agent', paused: false, project: null, agent: 'codex', model: '', effort: '', limit: 2 }, 'Orca\'s default agent; a board in a folder has no project of its own')
+  assert.deepEqual(await set(), { who: 'agent', paused: false, project: null, bot: null, chat: null, agent: 'codex', model: '', effort: '', limit: 2 }, 'Orca\'s default agent; a board in a folder has no project of its own')
   assert.deepEqual(options('Project'), ["Only the card's Repo: line", 'app', 'site'])
   await p.select({ type: 'Select', label: 'Project' }, 'p-app')
   await p.select({ type: 'Select', label: 'Agent' }, 'claude')
@@ -286,7 +276,7 @@ on('the Kanvas panel: nobody at first; an agent for each card with its project, 
   await p.select({ type: 'Select', label: 'Model' }, 'claude-opus-5-6')
   await p.select({ type: 'Select', label: 'Effort' }, 'high')
   await p.select({ type: 'Select', label: 'Agents at once' }, '1')
-  assert.deepEqual(await set(), { who: 'agent', paused: false, project: 'p-app', agent: 'claude', model: 'claude-opus-5-6', effort: 'high', limit: 1 })
+  assert.deepEqual(await set(), { who: 'agent', paused: false, project: 'p-app', bot: null, chat: null, agent: 'claude', model: 'claude-opus-5-6', effort: 'high', limit: 1 })
   await p.select({ type: 'Select', label: 'Model' }, 'other…')
   await p.type({ label: 'Model name or id' }, '--nope', { submit: true })
   assert.match(text(), /A model is 1 to 128 letters/)
@@ -302,7 +292,7 @@ on('the Kanvas panel: nobody at first; an agent for each card with its project, 
   assert.match(text(), /MP-11 · Working.*MP-12 · Queued.*it waits for a place: 1 at once/s)
   await p.press({ text: 'Pause' })
   await p.settled()
-  assert.match(text(), /Nothing starts now: agents are paused.*MP-12 · Queued/s)
+  assert.match(text(), /Nothing starts now: this board is paused.*MP-12 · Queued/s)
   await p.press({ text: 'Resume' })
   await p.select(radio, 'nobody')
   await p.settled()

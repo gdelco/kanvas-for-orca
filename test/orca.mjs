@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
+import { io, registryOf } from '../approvals.mjs'
 import { limited } from './limits.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -29,7 +30,7 @@ export function setup() {
   const sock = path.join(bin, 'sock')
   writeFileSync(path.join(bin, 'ask.cjs'), `let said = ''; const s = require('node:net').connect(${JSON.stringify(sock)}); s.end(JSON.stringify(process.argv.slice(2)))
 s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said); process.exitCode = said.includes('"ok":true') ? 0 : 1 })`)
-  writeFileSync(cli, `#!/bin/sh\n[ "$1" = repo ] && exec cat "${bin}/repo"\n[ "$1" = worktree ] && exec "${process.execPath}" "${bin}/ask.cjs" "$@"\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
+  writeFileSync(cli, `#!/bin/sh\n[ "$1" = repo ] && exec cat "${bin}/repo"\ncase "$1" in worktree|orchestration|bot) exec "${process.execPath}" "${bin}/ask.cjs" "$@";; esac\necho "$@" >> "${bin}/calls"\necho '{"ok":true,"result":{"agents":[{"id":"claude","name":"Claude","default":false},{"id":"codex","name":"Codex","default":true}]}}'\n`)
   chmodSync(cli, 0o755)
   writeFileSync(path.join(bin, 'repo'), '{"ok":true,"result":{"repo":{"id":"p-app"}}}')
   process.env.PATH = `${bin}${path.delimiter}/usr/bin${path.delimiter}/bin`
@@ -53,6 +54,27 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     async cli(p) {
       const { terminalId } = await orca.made(p, true)
       return { ok: true, result: { launch: { worktreeId: `${p.projectId}::${orca.workspaces.at(-1).path}`, outcome: { kind: 'terminal', handle: terminalId }, receipt: { detail: 'requested' } } } }
+    },
+    /** The person's bots, and Orca's mail for them: as the real one, it keeps what it takes and gives one request its same
+     *  answer again. `lose` is how many answers never arrive, `down` an error of Orca. */
+    bots: [{ id: 'b-1', name: 'Marta', paused: false }, { id: 'b-2', name: 'Otis', paused: false }], chats: [{ id: 'c-old', title: 'Garden', bot: 'b-1' }],
+    mail: [], receipts: {}, sends: 0, lose: 0, down: null,
+    bot(args, of) {
+      const ok = (result) => ({ ok: true, result }), no = (code, message) => ({ ok: false, error: { code, message } })
+      if (args[0] === 'bot' && args[1] === 'list') return ok({ bots: orca.bots, unreachable: [] })
+      const bot = orca.bots.find((b) => b.id === (of('bot') ?? of('to').slice(4)))
+      if (!bot) return no('bot_not_found', 'No bot')
+      if (args[0] === 'bot') return ok({ bot: bot.name, chats: orca.chats.filter((c) => c.bot === bot.id) })
+      orca.sends++
+      if (orca.down) return no(orca.down, 'Orca says no')
+      const request = of('retry-request'), said = JSON.stringify(args)
+      if (orca.receipts[request]) return orca.receipts[request].said === said ? orca.receipts[request].answer : no('request_mismatch', 'Another message')
+      if (bot.paused) return no('bot_paused', `${bot.name} is paused`)
+      let chat = of('chat')
+      if (chat === 'new') orca.chats.push({ id: chat = `c-${++orca.n}`, title: of('subject'), bot: bot.id })
+      else if (!orca.chats.some((c) => c.id === chat && c.bot === bot.id && !c.closed)) return no('bot_chat_not_found', `${bot.name} has no chat ${chat}`)
+      orca.mail.push({ bot: bot.id, chat, type: of('type'), from: of('from'), subject: of('subject'), body: of('body'), claim: / claim (\S+) /.exec(of('body'))?.[1] })
+      return (orca.receipts[request] = { said, answer: ok({ message: { id: `msg_${orca.mail.length}`, to_handle: `orca_session_id:${chat}` } }) }).answer
     },
     /** What workspace.create does, up to starting the agent; tests put another one in its place. */
     async create(p) { return orca.made(p, true) },
@@ -89,6 +111,11 @@ s.on('data', (d) => { said += d }).on('close', () => { process.stdout.write(said
     let said = ''
     for await (const d of s) said += d
     const args = JSON.parse(said), of = (flag) => args.find((a) => a.startsWith(`--${flag}=`))?.slice(flag.length + 3)
+    if (args[0] !== 'worktree') {
+      const out = orca.bot(args, of)
+      if (args[0] === 'orchestration' && out.ok && orca.lose && orca.lose--) return s.end('')
+      return s.end(JSON.stringify(out))
+    }
     orca.cliCalls.push(args)
     const out = await orca.cli({ projectId: of('repo').replace(/^id:/, ''), name: of('name'), agent: of('agent'), prompt: of('prompt') })
     s.end(out ? JSON.stringify(out) : '')
@@ -138,3 +165,15 @@ export const on = (name, fn, options = {}) => test(name, { timeout: 60000, ...op
   const t = setup()
   try { await t.mount(); await fn(t); assert.deepEqual(t.orca.worker.refusals, []) } finally { await t.cleanup() }
 })
+/** The same where an approval waits `delay` ms and a refused message `retry` ms, with `cards` proposed MP-11, MP-12… that wait
+ *  for nothing. */
+export const cardsOn = (name, fn, { delay = 150, cards = 0, retry = 60000 } = {}) => on(name, async (t) => {
+  const was = { ...io }
+  Object.assign(io, { delayMs: delay, retryMs: retry })
+  t.ids = Array.from({ length: cards }, (_, i) => `MP-${11 + i}`)
+  t.registry = registryOf(t.file)
+  if (cards) t.edit((b) => b.tasks.push(...t.ids.map((id) => ({ id, title: id, state: 'proposed', group: 'MP', deps: [], at: '2026-01-01T00:00:00Z', by: 'agent', desc: '', notes: [] }))))
+  t.edit((b, task) => { task('MP-04').state = 'done' }) // AP-03 waits for nothing
+  try { await fn(t) } finally { Object.assign(io, was) }
+})
+export const registry = (t) => JSON.parse(readFileSync(registryOf(t.file), 'utf8'))
