@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
+import { limited } from './limits.mjs'
 import { registryOf } from '../approvals.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -114,7 +115,7 @@ function tools(b) {
 }
 
 // The page as Orca shows it: plugin files under the frame CSP, `orca` defined before any page script, the worker
-// behind `orca.plugin.request`. `hold` delays the worker's answers to board reads, to time an agent's write.
+// behind `orca.plugin.request`, with Orca's limits on every message (limits.mjs). `hold` delays the worker's answers to board reads, to time an agent's write.
 // `results` replaces host answers (another workspace list); `launcher` is the document of the editor opened.
 async function openPlugin(b, dir, { results = {}, launcher = null, before = null, lose = null } = {}) {
   const host = mockHost({ capabilities: ['workspace:read', 'workspace:write', 'workspace:create', 'agent:read', 'agent:launch', 'storage:own'], results: {
@@ -122,9 +123,10 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
     'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'trailhead', terminals: [] },
     ...results,
   } })
-  const worker = await mountWorker(main, { host })
+  const worker = limited(await mountWorker(main, { host }))
   // `lose(name)` true: that request is lost, as when the worker restarts while it runs; it never gets an answer.
-  const state = { refused: [], problems: [], writes: [], hold: null, worker, lose }
+  // `meet(name, input)` runs before a request reaches the worker: it can wait, or throw what Orca would refuse.
+  const state = { refused: [], problems: [], writes: [], asked: [], hold: null, meet: null, worker, lose }
   await b.send('Page.enable')
   await b.send('Runtime.enable')
   await b.send('Log.enable')
@@ -132,7 +134,7 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
   await b.send('Runtime.addBinding', { name: 'orcaRequest' })
   await b.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     const waiting = new Map(); let n = 0
-    window.__orcaReply = (id, ok, value) => { const p = waiting.get(id); if (!p) return; waiting.delete(id); ok ? p.resolve(value) : p.reject(Object.assign(new Error(value.message), { code: value.code })) }
+    window.__orcaReply = (id, ok, value) => { const p = waiting.get(id); if (!p) return; waiting.delete(id); ok ? p.resolve(value) : p.reject(Object.assign(new Error(value.message), { code: value.code, retryAfterMs: value.retryAfterMs })) }
     const on = []
     window.__orcaPost = (event, payload) => on.filter((x) => x[0] === event).forEach((x) => x[1](payload))
     window.orca = { document: { session: async () => ({ value: new URLSearchParams(location.search).get('l') ?? 'sample fixture launcher', readOnly: false, change() {}, onReplace() { return { dispose() {} } } }) },
@@ -163,7 +165,11 @@ async function openPlugin(b, dir, { results = {}, launcher = null, before = null
       if (state.lose?.(name)) return
       if (name === 'board.read' && state.hold) await state.hold
       let ok = true, value
-      try { value = await worker.request(name, input, { panel: 'board' }) } catch (e) { ok = false; value = { message: e.message, code: e.code } }
+      state.asked.push(name)
+      try {
+        await state.meet?.(name, input)
+        value = await worker.request(name, input, { panel: 'board' })
+      } catch (e) { ok = false; value = { message: e.message, code: e.code, retryAfterMs: e.retryAfterMs } }
       if (name === 'board.write' && ok) state.writes.push(value.status)
       await b.send('Runtime.evaluate', { expression: `__orcaReply(${id}, ${ok}, ${JSON.stringify(value ?? null)})` })
     } else if (m.method === 'Runtime.exceptionThrown') state.problems.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
@@ -695,6 +701,101 @@ test('a tab opened while the worker does not answer finds its board once it does
     empty = false
     await t.until(board, 'the board once its workspace is listed', 15000)
     assert.deepEqual(state.problems.filter((p) => !/no board from the page or server/.test(p)), [])
+  } finally {
+    await b.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// Orca takes at most 64 KiB in a message: what is larger goes to the worker in parts. The board is made up, with
+// accents, so its bytes are more than its characters.
+test('boards and images over what Orca takes in a message: Approve, conflicts, refusals and a 2 MB image', { skip, timeout: 120000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-large-'))
+  const large = (size) => {
+    const x = JSON.parse(readFileSync(SAMPLE, 'utf8')), words = 'Señalización del camino según el guía de montaña, «añadida» en otoño. '
+    x.tasks.filter((t) => t.state === 'done').forEach((t, i, all) => { t.desc = words.repeat(Math.ceil(size / all.length / Buffer.byteLength(words))) })
+    writeFileSync(path.join(dir, 'kanvas.json'), JSON.stringify(x, null, 2) + '\n')
+    return Buffer.byteLength(readFileSync(path.join(dir, 'kanvas.json')))
+  }
+  assert.ok(large(80 * 1024) > 76800)
+  writeFileSync(path.join(dir, 'kanvas.kanvas'), 'sample fixture launcher')
+  const b = await browser()
+  try {
+    const t = tools(b), state = await openPlugin(b, dir)
+    const live = () => t.until(`document.querySelectorAll('#cards .card').length > 5 && document.querySelector('#sync .label').textContent === 'Live'`, 'graph')
+    const reload = async () => { await t.evaluate(`window.__before = true`); await b.send('Page.reload'); await t.until(`!window.__before && document.readyState === 'complete'`, 'reloaded'); await live() }
+    const said = (text) => t.until(`document.querySelector('#toasts').textContent.includes(${JSON.stringify(text)})`, text, 20000)
+    const approve = async (id) => {
+      await t.evaluate(`document.querySelectorAll('.toast').forEach((x) => x.remove()); location.hash = ''; location.hash = '${id}'`)
+      await t.until(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve')`, `Approve on ${id}`)
+      await t.evaluate(`[...document.querySelectorAll('#panel .now-actions button')].find((x) => x.textContent === 'Approve').click()`)
+    }
+    const saved = async (id) => { for (let i = 0; i < 100 && task(dir, id).state === 'proposed'; i++) await sleep(100); return task(dir, id).state }
+    const parts = () => state.asked.splice(0).filter((x) => x === 'upload').length
+    const file = () => readFileSync(path.join(dir, 'kanvas.json'), 'utf8')
+
+    // 1. Over 76 KB: approved, saved with every accent, and read back by a new tab.
+    await live()
+    let was = board(dir)
+    await approve('AP-03')
+    await said('Approved AP-03')
+    assert.equal(await saved('AP-03'), 'todo')
+    assert.deepEqual([state.writes.splice(0), parts()], [[200], 2])
+    assert.deepEqual(board(dir).tasks.map((x) => x.desc), was.tasks.map((x) => x.desc))
+    await reload()
+    assert.equal(await t.evaluate(`document.querySelector('.card[data-id="AP-03"]').getAttribute('aria-label').includes('Proposed')`), false)
+
+    // 2. Some 500 KB, and an agent writes while the parts are on their way: 409, and the page's change goes on top.
+    assert.ok(large(500 * 1024) > 500 * 1024)
+    await reload()
+    state.asked.length = 0
+    state.meet = (name, input) => {
+      if (name !== 'upload' || input.at === 0) return
+      state.meet = null
+      assert.equal(task(dir, 'AP-03').state, 'proposed', 'nothing is written halfway')
+      agent(dir, note('MP-04', 'written meanwhile'))
+    }
+    await approve('AP-03')
+    await said('Approved AP-03')
+    assert.equal(await saved('AP-03'), 'todo')
+    assert.equal(task(dir, 'MP-04').notes.at(-1).text, 'written meanwhile')
+    assert.deepEqual(state.writes.splice(0), [409, 200])
+    assert.ok(parts() >= 20)
+
+    // 3. Refused by Orca or by the worker: the reason, not that Kanvas stopped; the board stays as it was.
+    await live()
+    was = file()
+    for (const [name, code, why] of [['upload', 'too_large', 'message too large'], ['board.write', 'action_failed', 'The disk is full'], ['board.write', 'timeout', 'Kanvas stopped running or cannot be reached']]) {
+      state.meet = (n) => { if (n === name) throw Object.assign(new Error(code === 'timeout' ? 'timed out' : why), { code }) }
+      await approve('LN-03')
+      await said(`Not saved: ${why}`)
+      state.meet = null
+      await live()
+      assert.equal(file(), was)
+    }
+
+    // 4. A 2 MB image; Orca asks to wait on the way.
+    state.asked.length = 0
+    let waits = 2
+    state.meet = (name, input) => { if (name === 'upload' && input.at > 0 && waits-- > 0) throw Object.assign(new Error('too many messages'), { code: 'rate_limited', ...(waits ? { retryAfterMs: 300 } : {}) }) }
+    const image = `Uint8Array.from({ length: 2 * 1024 * 1024 }, (_, i) => [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a][i] ?? (i * 7) % 251)`
+    const sent = await t.evaluate(`fetch('api/files', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: new Blob([${image}]) }).then((r) => r.json())`)
+    assert.match(sent.path ?? JSON.stringify(sent), /^kanvas-files\/[0-9a-f]{16}\.png$/)
+    assert.equal(waits < 0, true)
+    assert.ok(readFileSync(path.join(dir, sent.path)).equals(Buffer.from(Uint8Array.from({ length: 2 * 1024 * 1024 }, (_, i) => [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a][i] ?? (i * 7) % 251))))
+    assert.match(await t.evaluate(`document.querySelector('#sync .label').textContent`), /Live/)
+    const text = await t.evaluate(`fetch('api/files', { method: 'POST', body: new Blob(['not an image']) }).then((r) => r.json())`)
+    assert.match(text.error, /Only PNG, JPEG/)
+    state.meet = null
+
+    // 5. Many messages at once: over 120 in 10 s Orca refuses them, and each one is answered in the end.
+    const many = await t.evaluate(`Promise.all(Array.from({ length: 150 }, () => fetch('/api/boards').then((r) => r.status))).then((x) => x.every((s) => s === 200))`)
+    assert.equal(many, true)
+
+    // 6. Grown by an agent over what Orca passes to an editor: the tab says so.
+    large(1.2 * 1024 * 1024)
+    await t.until(`!document.getElementById('lost').hidden && document.getElementById('lost').innerText.includes('Orca passes at most 1 MB to an editor')`, 'why it cannot be read', 15000)
+    assert.deepEqual(state.problems, [])
   } finally {
     await b.close()
     rmSync(dir, { recursive: true, force: true })

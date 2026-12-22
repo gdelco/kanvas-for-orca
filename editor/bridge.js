@@ -10,8 +10,22 @@
   const page = /** @type {any} */ (window)
   // The page's own helpers (build.mjs hands them over), for the menu and the dialog this file adds.
   const kanvas = () => page.orcaKanvasPage
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms))
+  // The page gives up on a read after 10 s, and whatever that read waits for ends with it.
+  const within = (/** @type {Promise<any>} */ p, /** @type {AbortSignal | undefined} */ signal) => !signal ? p
+    : Promise.race([p, new Promise((_, reject) => { const end = () => reject(new DOMException('aborted', 'AbortError')); signal.aborted ? end() : signal.addEventListener('abort', end, { once: true }) })])
+  // Orca takes 120 messages in 10 s from all the pages of this plugin together. One over that never reached the worker:
+  // it is sent again when Orca says, or a second later, for up to a minute.
   /** @returns {Promise<any>} */
-  const ask = (name, input, signal, timeoutMs = 20000) => orca.plugin.request(name, Object.assign({ workspace, launcher }, input), { timeoutMs, signal })
+  const ask = async (name, input, signal, timeoutMs = 20000) => {
+    for (const until = Date.now() + 60000; ;) {
+      try { return await orca.plugin.request(name, Object.assign({ workspace, launcher }, input), { timeoutMs, signal }) }
+      catch (e) {
+        if (e?.code !== 'rate_limited' || Date.now() > until) throw e
+        await within(pause((e.retryAfterMs ?? 1000) + 50), signal)
+      }
+    }
+  }
   // The board is the one next to the launcher this editor opened (its document, read through Orca's document
   // session and never changed), fixed for as long as the editor stays open. At a cold start the worker or the
   // workspace list may not be ready yet, so the first answer is waited for a little. A tab that is not shown (another
@@ -43,27 +57,36 @@
   let located = locate()
   located.catch(() => {})
   const whereabouts = () => (located = located.catch(() => locate()))
-  // The page gives up on a read after 10 s: finding the board counts in that time too.
-  const within = (/** @type {Promise<any>} */ p, /** @type {AbortSignal | undefined} */ signal) => !signal ? p
-    : Promise.race([p, new Promise((_, reject) => signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }))])
 
-  const reply = (r, body) => (lastError = r.status < 300 || r.status === 304 ? null : r.error || null, new Response(r.status === 304 ? null : body ?? r.text ?? JSON.stringify({ error: r.error }),
-    { status: r.status, headers: Object.assign({ 'Content-Type': 'application/json' }, r.etag ? { ETag: r.etag } : {}) }))
+  // `orcaError` is for the page's own error for a read (build.mjs), which has only the status otherwise.
+  const reply = (r, body) => (lastError = r.status < 300 || r.status === 304 ? null : r.error || null, Object.assign(new Response(r.status === 304 ? null : body ?? r.text ?? JSON.stringify({ error: r.error }),
+    { status: r.status, headers: Object.assign({ 'Content-Type': 'application/json' }, r.etag ? { ETag: r.etag } : {}) }), { orcaError: lastError }))
+  // A refusal of the worker or of Orca answers with its reason. Only no answer at all goes on as an error, which the
+  // page shows as Kanvas having stopped.
+  const answer = async (/** @type {() => Promise<any>} */ fn) => {
+    try { return reply(await fn()) } catch (e) {
+      if (typeof e?.code !== 'string' || ['timeout', 'unavailable', 'cancelled'].includes(e.code)) throw e
+      return reply({ status: 400, error: e.message })
+    }
+  }
 
   const base64 = (bytes) => {
     let s = ''
     for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
     return btoa(s)
   }
-  const CHUNK = 512 * 1024
+  // Orca refuses a message over 64 KiB (65,536 bytes of UTF-8, the whole request). This many bytes are 60 KiB in base64.
+  const CHUNK = 45 * 1024
 
-  async function upload(blob) {
-    const bytes = new Uint8Array(await blob.arrayBuffer()), id = Math.random().toString(36).slice(2)
-    for (let at = 0; ; at += CHUNK) {
-      const done = at + CHUNK >= bytes.length
-      const r = await ask('image.write', { upload: id, data: base64(bytes.subarray(at, at + CHUNK)), done })
-      if (done) return r.path
+  // Sends a board or an image in parts; the worker keeps them until the request that names the upload uses it. After
+  // the first 20 parts, 8 a second, which leaves room for the reads of the open boards.
+  async function send(/** @type {Uint8Array} */ bytes) {
+    const upload = { id: Math.random().toString(36).slice(2), size: bytes.length }
+    for (let at = 0; at < bytes.length; at += CHUNK) {
+      if (at >= 20 * CHUNK) await pause(125)
+      await ask('upload', { launcher: null, id: upload.id, at, data: base64(bytes.subarray(at, at + CHUNK)) })
     }
+    return upload
   }
 
   window.fetch = async (url, opts = {}) => {
@@ -73,8 +96,12 @@
       await within(whereabouts(), opts.signal)
       // An explicit approval (see orcaKanvasApproval) names its tasks; the worker checks this very write approved them.
       const approve = headers.get('X-Kanvas-Approve')
-      if (method === 'PUT') return reply(await ask('board.write', Object.assign({ ifMatch: headers.get('If-Match'), text: String(opts.body) }, approve ? { approve: approve.split(' ') } : {})))
-      return reply(await ask('board.read', { ifNoneMatch: headers.get('If-None-Match') }, opts.signal))
+      if (method === 'PUT') return answer(async () => {
+        const text = String(opts.body), bytes = new TextEncoder().encode(text)
+        const board = bytes.length > CHUNK ? { upload: await send(bytes) } : { text }
+        return ask('board.write', Object.assign({ ifMatch: headers.get('If-Match') }, board, approve ? { approve: approve.split(' ') } : {}))
+      })
+      return answer(() => ask('board.read', { ifNoneMatch: headers.get('If-None-Match') }, opts.signal))
     }
     if (u === '/api/boards' && method === 'GET') {
       await whereabouts()
@@ -83,8 +110,8 @@
     }
     if (u === 'api/files' && method === 'POST') {
       await whereabouts()
-      try { return reply({ status: 200 }, JSON.stringify({ path: await upload(opts.body) })) }
-      catch (e) { return reply({ status: 400, error: e.message }) }
+      const image = new Uint8Array(await /** @type {Blob} */ (opts.body).arrayBuffer())
+      return answer(async () => ({ status: 200, text: JSON.stringify(await ask('image.write', { upload: await send(image) })) }))
     }
     if (/^\/|^api\//.test(u)) return new Response('{"error":"Not available in Orca"}', { status: 404 })
     return realFetch(url, opts)

@@ -51,7 +51,8 @@ orca plugin test .              # every test/*.test.mjs
 
 - `test/worker.test.mjs`: the worker against copies of the sample board in temporary folders: reading and writing
   with ETags and conflicts, the lock, refusals, attachments, finding boards, the board menu, two boards with the same
-  ids, copies of one board in several worktrees (the oldest first and counted), New board from nothing, and the offline `build.mjs --check`; the
+  ids, copies of one board in several worktrees (the oldest first and counted), New board from nothing, boards and
+  images sent in parts, and the offline `build.mjs --check`; the
   `agent.launch.before` hook (`KANVAS_BOARD` for agents in worktrees, with the workspace ids Orca really gives the hook
   and `workspace.list`, and with `KANVAS_PY` the whole case in a temporary git repository and worktree); the status
   bar count, its warnings, and that it counts as the page's `waitingIn` does.
@@ -68,8 +69,12 @@ orca plugin test .              # every test/*.test.mjs
   worker behind it: Graph, Board, editing, creating, dependencies, agent writes during edits, conflicts, reopening,
   approvals, the board menu, switching boards, New board, a hidden tab of a copied board that waits to be shown, a tab
   whose first read is lost while the plugin restarts (it recovers by itself, with Open Kanvas or with Try again; a tab
-  with its board open keeps its unsaved text), Start agent… and what a card shows of its agent (also in a tab that
-  recovered) and its pull request. Skipped without Chromium.
+  with its board open keeps its unsaved text), boards and images larger than a message, Start agent… and what a card
+  shows of its agent (also in a tab that recovered) and its pull request. Skipped without Chromium.
+
+`test/limits.mjs` puts Orca's own limits on every request of these tests, which `orca/testing` does not have: 64 KiB in
+a message, 120 messages in 10 s from all the pages of a plugin, and 1 MiB in an answer. The page sends what does not fit
+in a message in parts (`send` in `editor/bridge.js`, `uploads` in `worker.mjs`).
 
 Environment variables:
 

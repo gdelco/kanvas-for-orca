@@ -2088,7 +2088,7 @@ function serverStore() {
     catch (e) { throw lostError("Kanvas stopped running or cannot be reached"); }
     finally { clearTimeout(timer); }
   };
-  const answered = (r) => (r.status === 404 ? Object.assign(lostError("this board was closed in Kanvas"), { closed: true }) : new Error(`server answered ${r.status}`));
+  const answered = (r) => (r.status === 404 ? Object.assign(lostError("this board was closed in Kanvas"), { closed: true }) : r.orcaError ? lostError(r.orcaError) : new Error(`server answered ${r.status}`));
   return {
     kind: "server",
     async load() {

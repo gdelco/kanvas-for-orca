@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
+import { limited } from './limits.mjs'
 import { defaultPrompt, installedAgents, MAX_PROMPT, preselect } from '../agents.mjs'
 import { claim, claimOf, entryFor, registryOf } from '../approvals.mjs'
 
@@ -90,7 +91,7 @@ function setup() {
       'storage.set': ({ key, value }) => { orca.storage[key] = structuredClone(value); return { ok: true } },
       'storage.keys': () => ({ keys: Object.keys(orca.storage) }),
     } })
-    orca.worker = await mountWorker(main, { host, hooks: ['agent.launch.before'] })
+    orca.worker = limited(await mountWorker(main, { host, hooks: ['agent.launch.before'] }))
     live.push(orca.worker)
     return orca.worker
   }

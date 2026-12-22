@@ -25,6 +25,8 @@ export const PATCHES = [
   ['else if (location.protocol.startsWith("http")) await open(serverStore());', 'else await open(serverStore()); // orca: always the worker'],
   // No welcome screen (it offers browser file pickers): say why the board did not open.
   ['if (!store) showWelcome();', 'if (!store) orcaKanvasFailed(() => open(serverStore()));'],
+  // A read that is refused shows why in the banner, not only a status in a tooltip.
+  [': new Error(`server answered ${r.status}`));', ': r.orcaError ? lostError(r.orcaError) : new Error(`server answered ${r.status}`));'],
   // Images come from the worker as blob: URLs.
   ['imageUrl: (ref) => ref,', 'imageUrl: (ref) => orcaKanvasImage(ref, () => render()),'],
   // Phone access needs the Kanvas server.

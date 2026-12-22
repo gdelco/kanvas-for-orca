@@ -144,6 +144,8 @@ arguments: `orca agent installed --json` when you open the **Start agent…** di
   [docs/agents.md](docs/agents.md#agents-in-orcas-chat-view-or-started-by-hand).
 - **Start agent…** works in Git projects on this computer, one agent at a time per card, and the card follows only the
   agent started from it. That agent always runs in a terminal: Orca's plugin API cannot start one as a chat.
+- A board can be up to 1 MB and an image up to 10 MB. Orca passes at most 1 MiB at once to an editor, so a larger board
+  does not open, and a change that would make it larger is not saved: the page says so, and `kanvas.json` stays as it is.
 - Kanvas's own server mode (`kanvas serve`), its phone access and its export are not part of this plugin; use the
   Kanvas CLI for them.
 - The page is the Kanvas 0.5.0 page. A newer Kanvas CLI keeps working as long as the board format stays the same;

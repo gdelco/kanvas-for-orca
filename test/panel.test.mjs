@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import * as main from '../worker.mjs'
+import { limited } from './limits.mjs'
 import * as panel from '../panel.tsx'
 
 process.env.KANVAS_FOR_ORCA_HOME = mkdtempSync(path.join(tmpdir(), 'kanvas-approvals-home-'))
@@ -12,13 +13,13 @@ process.env.KANVAS_FOR_ORCA_HOME = mkdtempSync(path.join(tmpdir(), 'kanvas-appro
 test('first run: no board anywhere, the panel makes the first one and lists it; approvals are off', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'kanvas-first-'))
   try {
-    const worker = await mountWorker(main, { host: mockHost({ results: {
+    const worker = limited(await mountWorker(main, { host: mockHost({ results: {
       'workspace.list': { workspaces: [{ id: 'ws1', kind: 'folder', name: 'garden', path: dir, branch: null, hostId: 'local' }], truncated: false },
       'workspace.readContext': { workspaceId: 'ws1', branch: '', displayName: 'garden', terminals: [] },
       'workspace.open': { opened: true },
       'editor.open': { opened: true },
       'statusBar.update': { ok: true },
-    } }) })
+    } }) }))
     const via = (name) => (input) => worker.request(name, input, { panel: 'boards' })
     const names = ['boards.list', 'board.destinations', 'approvals.status', 'board.open', 'board.create']
     const p = await mount(panel, { host: mockHost({ requests: Object.fromEntries(names.map((n) => [n, via(n)])) }) })

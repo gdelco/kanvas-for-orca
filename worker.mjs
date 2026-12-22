@@ -19,6 +19,8 @@ const NO_BOARD = 'There is no kanvas.json at the root of this workspace. Make on
 const LOCK_TIMEOUT = 10000
 const STALE_LOCK_AGE = 5000
 const MAX_IMAGE = 10 * 1024 * 1024
+// A board goes to the editor in one answer, which Orca limits to 1 MiB: this leaves room for the rest of the answer.
+export const MAX_BOARD = 1024 * 1024 - 4096
 const STATES = ['proposed', 'todo', 'doing', 'review', 'done']
 const ID_RE = /^[A-Za-z][A-Za-z0-9]*-\d+$/
 const PREFIX_RE = /^[A-Z][A-Z0-9]{0,5}$/
@@ -95,10 +97,43 @@ async function locked(board, fn) {
   try { return await fn() } finally { await fs.rm(lock, { force: true }) }
 }
 
+const tooBig = (size) => ({ status: 413, error: `This board is ${(size / 1024 / 1024).toFixed(2)} MB, and Orca passes at most 1 MB to an editor. Use the Kanvas CLI or "kanvas serve" for it, or move finished tasks to another board` })
+
+/** What the editor sends in parts, since Orca refuses a message over 64 KiB. They stay in memory until the request
+ *  that names the upload takes them whole, so a part never reaches a file. One left halfway goes after `idleMs`. */
+export function uploads(idleMs = 60000) {
+  const open = new Map()
+  const drop = (id) => { clearTimeout(open.get(id)?.timer); open.delete(id) }
+  const refuse = (id, code, message) => { drop(id); throw fail(code, message) }
+  const INTERRUPTED = 'What you sent did not arrive whole (Kanvas for Orca may have restarted); try again'
+  return {
+    add(id, at, data) {
+      const up = open.get(id) ?? { parts: [], size: 0, timer: undefined }, part = Buffer.from(String(data ?? ''), 'base64')
+      if (at !== up.size || !part.length) refuse(id, 'conflict', INTERRUPTED)
+      if (up.size + part.length > MAX_IMAGE) refuse(id, 'invalid_params', `More than ${MAX_IMAGE / 1024 / 1024} MB cannot be sent`)
+      if ([...open.values()].reduce((n, x) => n + x.size, part.length) > 4 * MAX_IMAGE) refuse(id, 'action_failed', 'Too much is being sent at once; try again in a minute')
+      up.parts.push(part)
+      up.size += part.length
+      clearTimeout(up.timer)
+      up.timer = setTimeout(drop, idleMs, id)
+      up.timer.unref?.()
+      open.set(id, up)
+    },
+    /** The whole upload, once. */
+    take(id, size) {
+      const up = open.get(id)
+      if (!up || up.size !== size) refuse(id, 'conflict', INTERRUPTED)
+      drop(id)
+      return Buffer.concat(up.parts)
+    },
+  }
+}
+
 /** GET api/board. */
 export async function readBoard(board, ifNoneMatch) {
   let data
   try { data = await fs.readFile(board) } catch { return { status: 503, error: NO_BOARD } }
+  if (data.length > MAX_BOARD) return tooBig(data.length)
   const etag = etagOf(data)
   if (ifNoneMatch === etag) return { status: 304, etag }
   return { status: 200, etag, text: data.toString('utf8') }
@@ -116,9 +151,11 @@ export async function writeBoard(board, ifMatch, text, approve = []) {
   const errors = structuralErrors({ groups: parsed.groups ?? [], tasks: parsed.tasks })
   if (errors.length) return { status: 400, error: errors.join('; ') }
   const data = Buffer.from(text, 'utf8')
+  if (data.length > MAX_BOARD) return tooBig(data.length)
   try {
     return await locked(board, async () => {
       const current = await fs.readFile(board)
+      if (current.length > MAX_BOARD) return tooBig(current.length)
       const tag = etagOf(current)
       if (ifMatch !== tag) return { status: 409, etag: tag, text: current.toString('utf8') }
       if (!data.equals(current)) await writeAtomic(board, data)
@@ -403,14 +440,19 @@ export default function activate(orca) {
     throw fail('action_failed', `${matches.length} workspaces have this same ${LAUNCHER} (copies of one board: ${matches.map((w) => w.name).join(', ')}). Choose the one you want in the board menu or the Kanvas panel, or open this tab from its own workspace`)
   })
   orca.panels.handle('board.read', async (input) => readBoard(await boardOf(input), input?.ifNoneMatch ?? null))
+  const sent = uploads()
+  const taken = (input, panel) => sent.take(`${panel.id}:${input?.upload?.id}`, input?.upload?.size)
+  orca.panels.handle('upload', async (input, { panel }) => { sent.add(`${panel.id}:${input?.id}`, input?.at, input?.data); return null })
+  // The whole board at once, as `text`, or as an upload when it does not fit in a message.
   orca.panels.handle('board.write', async (input, { panel }) => {
-    if (typeof input?.text !== 'string') throw fail('invalid_params', 'Expected the board text')
+    const text = input?.upload ? taken(input, panel).toString('utf8') : input?.text
+    if (typeof text !== 'string') throw fail('invalid_params', 'Expected the board text')
     const board = await boardOf(input)
-    const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, input.text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
+    const { approved: ids, ...reply } = await writeBoard(board, input.ifMatch ?? null, text, Array.isArray(input.approve) ? input.approve.slice(0, 200) : [])
     if (reply.status === 200) {
       // A card whose agent was started from the board is not announced to an automation too.
       const has = ids.length ? await started.state(board).catch(() => ({})) : {}
-      await approved.saved(board, input.text, ids.filter((id) => !has[id.toUpperCase()]?.live), panel.id)
+      await approved.saved(board, text, ids.filter((id) => !has[id.toUpperCase()]?.live), panel.id)
       tick()
     }
     return reply
@@ -430,18 +472,7 @@ export default function activate(orca) {
     const offset = Math.max(0, Number(input?.offset) || 0)
     return { type: img.type, size: img.data.length, data: img.data.subarray(offset, offset + CHUNK).toString('base64') }
   })
-  // An image arrives in chunks under an id the editor picks; the last one stores it.
-  const uploads = new Map()
-  orca.panels.handle('image.write', async (input, { panel }) => {
-    const id = `${panel.id}:${input?.upload}`
-    const parts = uploads.get(id) || []
-    const chunk = Buffer.from(String(input?.data ?? ''), 'base64')
-    parts.push(chunk)
-    if (parts.reduce((n, p) => n + p.length, 0) > MAX_IMAGE) { uploads.delete(id); throw fail('invalid_params', `Images can be ${MAX_IMAGE / 1024 / 1024} MB at most`) }
-    if (!input?.done) { uploads.set(id, parts); return { path: null } }
-    uploads.delete(id)
-    return { path: await storeImage(await boardOf(input), Buffer.concat(parts)) }
-  })
+  orca.panels.handle('image.write', async (input, { panel }) => ({ path: await storeImage(await boardOf(input), taken(input, panel)) }))
 
   // The page's "/api/boards" of `kanvas serve`, and the panel's list: the boards to choose from. The editor's own
   // board is always there, even one not offered (a hidden project's), so the page never takes it for closed.

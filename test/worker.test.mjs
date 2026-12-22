@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
+import { limited } from './limits.mjs'
 import { check } from '../build.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -35,7 +36,7 @@ async function mounted(dir, extra = {}) {
       'statusBar.update': { ok: true },
     },
   })
-  return mountWorker(main, { host })
+  return limited(await mountWorker(main, { host }))
 }
 
 test('the editor page is the pinned Kanvas 0.5.0 page with only the listed changes (offline check)', () => {
@@ -164,19 +165,84 @@ test('a missing board says how to make one, and is not taken for a closed server
   rmSync(dir, { recursive: true })
 })
 
+/** What the editor does with what does not fit in a message: parts, then the request that uses them. */
+async function send(w, data, id = 'u') {
+  for (let at = 0; at < data.length; at += 45 * 1024) await w.request('upload', { id, at, data: data.subarray(at, at + 45 * 1024).toString('base64') })
+  return { id, size: data.length }
+}
+
 test('attachments: stored by content hash as the CLI names them, read back in chunks, refused when not an image', async () => {
-  const dir = workspace(), w = await mounted(dir)
+  const dir = workspace(), w = await mounted(dir), at = { workspace: 'ws1', launcher: L }
   const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(main.CHUNK + 1000, 7)])
-  const half = png.length >> 1
-  assert.deepEqual(await w.request('image.write', { workspace: 'ws1', launcher: L, upload: 'u', data: png.subarray(0, half).toString('base64') }), { path: null })
-  const { path: ref } = await w.request('image.write', { workspace: 'ws1', launcher: L, upload: 'u', data: png.subarray(half).toString('base64'), done: true })
+  const { path: ref } = await w.request('image.write', { ...at, upload: await send(w, png) })
   assert.match(ref, /^kanvas-files\/[0-9a-f]{16}\.png$/)
-  const a = await w.request('image.read', { workspace: 'ws1', launcher: L, ref })
-  const b = await w.request('image.read', { workspace: 'ws1', launcher: L, ref, offset: main.CHUNK })
+  const a = await w.request('image.read', { ...at, ref })
+  const b = await w.request('image.read', { ...at, ref, offset: main.CHUNK })
   assert.equal(a.size, png.length)
   assert.ok(Buffer.concat([Buffer.from(a.data, 'base64'), Buffer.from(b.data, 'base64')]).equals(png))
-  await assert.rejects(w.request('image.write', { workspace: 'ws1', launcher: L, upload: 'v', data: Buffer.from('<svg/>').toString('base64'), done: true }), /PNG, JPEG/)
+  await assert.rejects(w.request('image.write', { ...at, upload: await send(w, Buffer.from('<svg/>'), 'v') }), /PNG, JPEG/)
   rmSync(dir, { recursive: true })
+})
+
+test('a board over a message is written from an upload, whole or not at all, with the same checks', async () => {
+  const dir = workspace(), file = path.join(dir, 'kanvas.json'), w = await mounted(dir), at = { workspace: 'ws1', launcher: L }
+  const { etag, text } = await w.request('board.read', at), before = readFileSync(file, 'utf8')
+  const next = JSON.parse(text)
+  next.tasks[0].desc = 'Señalización añadida según el guía. '.repeat(3000)
+  const data = Buffer.from(JSON.stringify(next, null, 2) + '\n')
+  await assert.rejects(w.request('board.write', { ...at, ifMatch: etag, text: data.toString() }), { code: 'too_large' }, 'Orca does not take it in one message')
+  // Halfway, out of order, with a part missing, or from a worker that has restarted: nothing is written.
+  const part = (id, at, size = 45000) => w.request('upload', { id, at, data: data.subarray(at, at + size).toString('base64') })
+  await part('half', 0)
+  await assert.rejects(w.request('board.write', { ...at, ifMatch: etag, upload: { id: 'half', size: data.length } }), /did not arrive whole/)
+  await part('gap', 0)
+  await assert.rejects(part('gap', 90000), /did not arrive whole/)
+  await assert.rejects(w.request('board.write', { ...at, ifMatch: etag, upload: { id: 'never', size: data.length } }), /did not arrive whole/)
+  assert.equal(readFileSync(file, 'utf8'), before)
+  // Another version on disk: 409 with it, nothing written.
+  const stale = await w.request('board.write', { ...at, ifMatch: '"old"', upload: await send(w, data) })
+  assert.deepEqual([stale.status, stale.etag, stale.text], [409, etag, text])
+  assert.equal(readFileSync(file, 'utf8'), before)
+  // Whole: written as it is, byte by byte, and used once.
+  const upload = await send(w, data)
+  assert.equal((await w.request('board.write', { ...at, ifMatch: etag, upload })).status, 200)
+  assert.ok(readFileSync(file).equals(data))
+  await assert.rejects(w.request('board.write', { ...at, ifMatch: etag, upload }), /did not arrive whole/)
+  rmSync(dir, { recursive: true })
+})
+
+test('a board over what Orca passes to an editor is refused with the reason, to read or to write', async () => {
+  const dir = workspace(), file = path.join(dir, 'kanvas.json'), w = await mounted(dir), at = { workspace: 'ws1', launcher: L }
+  const { etag, text } = await w.request('board.read', at), b = JSON.parse(text)
+  const sized = (size) => { b.tasks[0].desc = ''; b.tasks[0].desc = 'x'.repeat(size - Buffer.byteLength(JSON.stringify(b))); return Buffer.from(JSON.stringify(b)) }
+  const over = await w.request('board.write', { ...at, ifMatch: etag, upload: await send(w, sized(main.MAX_BOARD + 1)) })
+  assert.equal(over.status, 413)
+  assert.match(over.error, /1\.00 MB, and Orca passes at most 1 MB/)
+  assert.equal(readFileSync(file, 'utf8'), text)
+  // The largest one goes both ways.
+  assert.equal((await w.request('board.write', { ...at, ifMatch: etag, upload: await send(w, sized(main.MAX_BOARD)) })).status, 200)
+  assert.equal((await w.request('board.read', at)).status, 200)
+  // Grown by the CLI.
+  writeFileSync(file, sized(1.5 * 1024 * 1024))
+  const read = await w.request('board.read', at)
+  assert.deepEqual([read.status, read.text], [413, undefined])
+  assert.match(read.error, /1\.50 MB/)
+  rmSync(dir, { recursive: true })
+})
+
+test('uploads are bounded: one, all together, and in time', async () => {
+  const MB = 1024 * 1024, mega = Buffer.alloc(MB).toString('base64'), up = main.uploads(80)
+  const fill = (id, n) => { for (let i = 0; i < n; i++) up.add(id, i * MB, mega) }
+  fill('a', 10)
+  assert.throws(() => up.add('a', 10 * MB, mega), /More than 10 MB/)
+  assert.throws(() => up.take('a', 10 * MB), /did not arrive whole/, 'and it is gone')
+  for (const id of ['b', 'c', 'd', 'e']) fill(id, 10)
+  assert.throws(() => up.add('f', 0, mega), /Too much/)
+  assert.equal(up.take('b', 10 * MB).length, 10 * MB)
+  up.add('f', 0, mega)
+  await new Promise((r) => setTimeout(r, 200))
+  assert.throws(() => up.take('f', MB), /did not arrive whole/, 'left halfway')
+  fill('g', 10)
 })
 
 // "Open Kanvas" (palette and status bar item), the board selector and "New board".
@@ -193,7 +259,7 @@ async function opener(list, context, results = {}) {
       ...results,
     },
   })
-  return mountWorker(main, { host })
+  return limited(await mountWorker(main, { host }))
 }
 const shown = (w) => ({ workspace: w.host.callsOf('workspace.open'), editor: w.host.callsOf('editor.open') })
 const opens = (...ids) => ({ workspace: ids.map((id) => ({ workspaceId: id })), editor: ids.map((id) => ({ workspaceId: id, path: 'kanvas.kanvas' })) })
@@ -476,7 +542,7 @@ async function launcher(project, tree, { results = {}, projectBoard = true } = {
       ...results,
     },
   })
-  return mountWorker(main, { host, hooks: ['agent.launch.before'] })
+  return limited(await mountWorker(main, { host, hooks: ['agent.launch.before'] }))
 }
 const launch = (workspaceId, extra = {}) => ({ agent: 'claude', workspaceId, workspaceKind: 'worktree', command: 'claude', env: {}, ...extra })
 // The hook names a workspace by Orca's internal id, project id and path; workspace.list gives worktrees an identity id.

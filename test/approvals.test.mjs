@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as main from '../worker.mjs'
+import { limited } from './limits.mjs'
 import * as approvals from '../approvals.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -50,7 +51,7 @@ async function worker(dirs) {
     'workspace.list': { workspaces: dirs.map((d, i) => ({ id: `ws${i}`, kind: 'folder', name: path.basename(d), path: d, branch: null, hostId: 'local' })), truncated: false },
     'workspace.readContext': null, 'workspace.open': { opened: true }, 'editor.open': { opened: true }, 'statusBar.update': { ok: true },
   } })
-  const w = await mountWorker(main, { host })
+  const w = limited(await mountWorker(main, { host }))
   live.push(w)
   return w
 }
